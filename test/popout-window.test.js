@@ -507,8 +507,12 @@ test('a close a quit asked for, held after Stay, is dropped if that quit stopped
 })
 
 test('the wait after Stay uses a monotonic clock by default', () => {
-  // A wall clock set back an hour after Stay must not hold a close for an hour.
+  // A wall clock set back an hour after Stay must not hold a close for an
+  // hour. The fake wall clock is installed before the manager is made, so a
+  // default that captured Date.now would see it too.
   const realNow = Date.now
+  let wall = realNow()
+  Date.now = () => wall
   try {
     const timers = []
     const windows = []
@@ -532,9 +536,10 @@ test('the wait after Stay uses a monotonic clock by default', () => {
     const { contents: page, window: host } = popouts.open({ options: {}, webPreferences: {} })
     page.close = () => {}
     stay()
-    Date.now = () => realNow() - 3600000
+    wall -= 3600000
     host.close()
-    assert.ok(timers.every((ms) => ms <= 250), `waits ${timers}`)
+    assert.equal(timers.length, 1, 'the close right after Stay is held once')
+    assert.ok(timers[0] > 0 && timers[0] <= 250, `waits ${timers}`)
   } finally {
     Date.now = realNow
   }

@@ -220,6 +220,11 @@ app.whenReady().then(async () => {
   // and no other window of any kind.
   await until(() => d2Host.isDestroyed())
   const before8d = new Set(BrowserWindow.getAllWindows().map((w) => w.id))
+  // Every window created from here until the page is registered, including
+  // one that opens and closes again before the check.
+  const created8d = []
+  const onCreated8d = (_event, window) => created8d.push(window)
+  app.on('browser-window-created', onCreated8d)
   await run3(`window.open('/activity', 'draft-2'); 1`)
   check('same name after close opens a new framed window', await until(() => hosts().length === count && !hosts().includes(d2Host)), `hosts ${hosts().map((w) => popouts.pageFor(w).getURL()).join(' ')}`)
   const d3Host = hosts().find((w) => !known.has(w))
@@ -228,6 +233,8 @@ app.whenReady().then(async () => {
   const added8d = BrowserWindow.getAllWindows().filter((w) => !before8d.has(w.id))
   check('the reopen adds exactly one window, the framed pop-out', added8d.length === 1 && added8d[0] === d3Host, `added ${added8d.length}`)
   check('reopened page is registered', await until(() => !d3.isLoading() && security.validateSender({ sender: d3, senderFrame: d3.mainFrame }, ['app'])))
+  app.removeListener('browser-window-created', onCreated8d)
+  check('the only window created by the reopen is the framed pop-out', created8d.length === 1 && created8d[0] === d3Host, `created ${created8d.length}`)
   d3Host.close()
   await until(() => d3Host.isDestroyed())
 
