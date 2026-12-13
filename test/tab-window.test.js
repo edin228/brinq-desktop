@@ -256,6 +256,53 @@ test('background opens load once and never steal selection; foreground opens sel
   assert.equal(f.state().tabs.length, 3)
 })
 
+// A script open (window.open without noopener) hands the tab host a page
+// Electron already made. The view that adopts it must carry the app
+// preferences, or its documents load with no app preload (#3447).
+test('a script-opened app page adopted as a tab gets the app preload; other pages get none', () => {
+  const f = fixture()
+  // Wired as main.js wires it: the real open handler of a registered tab.
+  f.security.setTabHost({ available: () => true, quitting: () => false, openTab: (args) => f.tabs.openTab(args) })
+  const home = f.tabs.home
+  home.mainFrame.url = `${BASE}/dashboard`
+  const url = `${BASE}/clients/7`
+  const result = home.popup({ url, disposition: 'foreground-tab', frameName: '', features: '', referrer: { url: home.getURL(), policy: 'default' } })
+  assert.equal(result.action, 'allow')
+  const guest = f.fakeContents(f.session, url)
+  const options = { webContents: guest, webPreferences: { ...result.overrideBrowserWindowOptions.webPreferences, openerSandboxFlags: 8 } }
+  assert.equal(result.createWindow(options), guest)
+  f.flush()
+  const preferences = f.viewOf(guest).webPreferences
+  assert.equal(preferences?.preload, '/preload.js')
+  assert.equal(preferences.contextIsolation, true)
+  assert.equal(preferences.nodeIntegration, false)
+  assert.equal(preferences.sandbox, true)
+  assert.equal(preferences.webviewTag, false)
+  // Inherited sandbox flags stay; the page is adopted, not reloaded.
+  assert.equal(preferences.openerSandboxFlags, 8)
+  assert.deepEqual(guest.loads, [])
+  assert.equal(f.state().selectedId, f.state().tabs.at(-1).id)
+  // Even preferences that ask for more are not loosened.
+  const loose = f.fakeContents(f.session, `${BASE}/clients/8`)
+  f.tabs.openTab({ opener: home, url: `${BASE}/clients/8`, options: { webContents: loose, webPreferences: { preload: '/evil.js', nodeIntegration: true, sandbox: false, contextIsolation: false, webviewTag: true } }, background: true })
+  assert.equal(f.viewOf(loose).webPreferences.preload, '/preload.js')
+  assert.equal(f.viewOf(loose).webPreferences.contextIsolation, true)
+  assert.equal(f.viewOf(loose).webPreferences.webviewTag, false)
+  assert.equal(f.viewOf(loose).webPreferences.nodeIntegration, false)
+  assert.equal(f.viewOf(loose).webPreferences.sandbox, true)
+  // A non-app page opened the same way never becomes a tab or gets the preload.
+  const tabsBefore = f.state().tabs.length
+  for (const target of ['about:blank', `blob:${BASE}/id`]) {
+    const plain = home.popup({ url: target, disposition: 'foreground-tab', frameName: '', features: '' })
+    assert.equal(plain.createWindow, undefined, target)
+    assert.equal(plain.overrideBrowserWindowOptions.webPreferences.preload, '', target)
+  }
+  for (const target of ['https://example.com/x', 'http://localhost:3005/clients/7', 'file:///tmp/x']) {
+    assert.equal(home.popup({ url: target, disposition: 'foreground-tab', frameName: '', features: '' }).action, 'deny', target)
+  }
+  assert.equal(f.state().tabs.length, tabsBefore)
+})
+
 test('tabs opened from Home stay beside it; opens from other windows append and raise the host', () => {
   const f = fixture()
   const label = (contents, title) => { contents.emit('page-title-updated', {}, title); f.flush() }

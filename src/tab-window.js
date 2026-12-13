@@ -416,10 +416,15 @@ function createTabWindow({
   }
 
   function addTab({ contents: guest = null, webPreferences, url, afterId, background, id: fixedId, provisional = null, lazy = false }) {
+    // Keep inherited sandbox flags, but never loosen the app preferences.
+    // A page Electron already made (a script open) takes them too: without
+    // them its documents load with no app preload (measured on Electron
+    // 44.4.5; popout-window.js does the same). Only window security's
+    // app-tab branch passes such a page.
+    const preferences = { ...webPreferences, ...appPreferences() }
     const view = guest
-      ? new WebContentsView({ webContents: guest })
-      // Keep inherited sandbox flags, but never loosen the app preferences.
-      : new WebContentsView({ webPreferences: { ...webPreferences, ...appPreferences() } })
+      ? new WebContentsView({ webContents: guest, webPreferences: preferences })
+      : new WebContentsView({ webPreferences: preferences })
     const id = fixedId ?? list.add({ afterId })
     const entry = {
       id, view, contents: view.webContents, url, title: '', loading: !guest && !lazy, failed: null,
