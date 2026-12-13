@@ -216,11 +216,17 @@ app.whenReady().then(async () => {
   afterAnswer = () => { choice = 0; d2Host.close() }
   d2Host.close()
   check('a close right after Stay still closes the window', await until(() => d2Host.isDestroyed(), 3000), `prompts ${prompts.length - before}`)
-  // 8d. The same name after the window closed builds a new, guarded window.
+  // 8d. The same name after the window closed builds a new, guarded window,
+  // and no other window of any kind.
+  await until(() => d2Host.isDestroyed())
+  const before8d = new Set(BrowserWindow.getAllWindows().map((w) => w.id))
   await run3(`window.open('/activity', 'draft-2'); 1`)
   check('same name after close opens a new framed window', await until(() => hosts().length === count && !hosts().includes(d2Host)), `hosts ${hosts().map((w) => popouts.pageFor(w).getURL()).join(' ')}`)
   const d3Host = hosts().find((w) => !known.has(w))
   const d3 = popouts.pageFor(d3Host)
+  await wait(400)
+  const added8d = BrowserWindow.getAllWindows().filter((w) => !before8d.has(w.id))
+  check('the reopen adds exactly one window, the framed pop-out', added8d.length === 1 && added8d[0] === d3Host, `added ${added8d.length}`)
   check('reopened page is registered', await until(() => !d3.isLoading() && security.validateSender({ sender: d3, senderFrame: d3.mainFrame }, ['app'])))
   d3Host.close()
   await until(() => d3Host.isDestroyed())
