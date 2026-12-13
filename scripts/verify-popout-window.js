@@ -90,6 +90,8 @@ app.whenReady().then(async () => {
   await opener.loadURL(`${base}/home`)
   const run = (js) => opener.webContents.executeJavaScript(js, true)
   const hosts = () => BrowserWindow.getAllWindows().filter((w) => w !== opener && popouts.pageFor(w))
+  // Every window, framed or not, by id: reuse must not open any window.
+  const allIds = () => BrowserWindow.getAllWindows().map((w) => w.id).sort().join(',')
 
   // 1. A named script open gets the frame; the page is registered as 'app'.
   await run(`window.open('/activity', 'activity-demo', 'width=900,height=700'); 1`)
@@ -112,9 +114,11 @@ app.whenReady().then(async () => {
   check('header painted dark', await until(async () => (await header.executeJavaScript('document.documentElement.dataset.theme')) === 'dark'))
 
   // 2. The same name again reaches the same page: no new window.
+  const ids2 = allIds()
   await run(`window.open('/activity2', 'activity-demo', 'width=900,height=700'); 1`)
   await until(() => pageWc.getURL().endsWith('/activity2'))
-  check('same-name open reuses the pop-out page', hosts().length === 1 && pageWc.getURL().endsWith('/activity2'))
+  await wait(400)
+  check('same-name open reuses the pop-out page, no window of any kind opens', allIds() === ids2 && pageWc.getURL().endsWith('/activity2'))
   check('reused page still registered', await until(() => security.validateSender({ sender: pageWc, senderFrame: pageWc.mainFrame }, ['app'])))
   check('header follows the new title', await until(async () => (await header.executeJavaScript('document.querySelector(".popout-title").textContent')) === 'Activity 2'))
 
@@ -199,10 +203,11 @@ app.whenReady().then(async () => {
   await gesture(d2)
   choice = 1
   let before = prompts.length
+  const ids8 = allIds()
   await run3(`window.open('/activity2', 'draft-2'); 1`)
   await until(() => prompts.length === before + 1); await wait(500)
   check('same-name open over a draft asks first', prompts.length === before + 1 && prompts.at(-1) === d2Host)
-  check('Stay keeps the draft in the same window', d2.getURL().endsWith('/draft') && hosts().length === count, `url ${d2.getURL()} hosts ${hosts().map((w) => popouts.pageFor(w).getURL()).join(' ')}`)
+  check('Stay keeps the draft in the same window', d2.getURL().endsWith('/draft') && hosts().length === count && allIds() === ids8, `url ${d2.getURL()} hosts ${hosts().map((w) => popouts.pageFor(w).getURL()).join(' ')}`)
   check('kept draft keeps its authority', await until(() => security.validateSender({ sender: d2, senderFrame: d2.mainFrame }, ['app'])))
   // 8c. Closed again right after Stay: the close waits out Chromium's
   // settle time instead of being dropped.
