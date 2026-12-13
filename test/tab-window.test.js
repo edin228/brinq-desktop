@@ -284,8 +284,10 @@ test('a script-opened app page adopted as a tab gets the app preload; other page
   assert.equal(f.state().selectedId, f.state().tabs.at(-1).id)
   // Even preferences that ask for more are not loosened.
   const loose = f.fakeContents(f.session, `${BASE}/clients/8`)
-  f.tabs.openTab({ opener: home, url: `${BASE}/clients/8`, options: { webContents: loose, webPreferences: { preload: '/evil.js', nodeIntegration: true, sandbox: false } }, background: true })
+  f.tabs.openTab({ opener: home, url: `${BASE}/clients/8`, options: { webContents: loose, webPreferences: { preload: '/evil.js', nodeIntegration: true, sandbox: false, contextIsolation: false, webviewTag: true } }, background: true })
   assert.equal(f.viewOf(loose).webPreferences.preload, '/preload.js')
+  assert.equal(f.viewOf(loose).webPreferences.contextIsolation, true)
+  assert.equal(f.viewOf(loose).webPreferences.webviewTag, false)
   assert.equal(f.viewOf(loose).webPreferences.nodeIntegration, false)
   assert.equal(f.viewOf(loose).webPreferences.sandbox, true)
   // A non-app page opened the same way never becomes a tab or gets the preload.

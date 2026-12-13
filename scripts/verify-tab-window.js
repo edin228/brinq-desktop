@@ -519,11 +519,16 @@ async function main() {
     scripted?.close()
     await until(() => !scripted || scripted.isDestroyed())
     const windowsBeforeBlank = BrowserWindow.getAllWindows().length
+    // The preload exposes nothing on about:blank, so the bridge being absent
+    // proves little: check the preload the window was created with too.
+    let blankPreload = null
+    tabs.home.once('did-create-window', (_window, details) => { blankPreload = details.options?.webPreferences?.preload ?? '(none)' })
     await click(tabs.home, '#script-blank')
     check('a script-opened blank page stays a window, not a tab', await until(() => BrowserWindow.getAllWindows().length === windowsBeforeBlank + 1))
     const blankWindow = BrowserWindow.getAllWindows().find((window) => window !== host)
     const blankApi = await blankWindow?.webContents.executeJavaScript('typeof window.electronAPI').catch((error) => String(error))
-    check('a script-opened blank page gets no app preload', blankApi === 'undefined', String(blankApi))
+    check('a script-opened blank page gets no app preload', blankApi === 'undefined' && blankPreload !== null &&
+      !String(blankPreload).endsWith('preload.js'), JSON.stringify({ api: blankApi, preload: blankPreload }))
     blankWindow?.destroy()
     tabs.selectHome()
 
