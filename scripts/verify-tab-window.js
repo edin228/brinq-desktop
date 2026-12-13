@@ -68,6 +68,8 @@ const ROUTES = {
   '/home': page('brinq | Home', `
     <a id="client" href="/clients/1">Client one</a>
     <button id="blank" onclick="window.open('/clients/2','_blank','noopener,noreferrer')">Open blank</button>
+    <button id="script" onclick="window.open('/clients/scripted')">Script open</button>
+    <button id="script-blank" onclick="window.open('about:blank')">Script blank</button>
     <button id="popout" onclick="window.open('/email/1','email-1','width=900,height=600')">Pop out email</button>
     <form id="post" method="post" action="/clients/posted" target="_blank"><button id="post-submit">Post</button></form>
     <iframe id="frame" sandbox="allow-popups" src="/framed" style="width:300px;height:80px"></iframe>`),
@@ -500,6 +502,29 @@ async function main() {
 
     await click(tabs.home, '#blank')
     check('window.open _blank opens a selected tab', await until(async () => (await stripState()).selected === '/clients/2'))
+    tabs.selectHome()
+
+    // A script open without noopener hands the tab host a page Electron
+    // already made; the tab adopts it and must keep the app preload (#3447).
+    await click(tabs.home, '#script')
+    check('a script window.open opens a selected tab', await until(async () => (await stripState()).selected === '/clients/scripted'))
+    const scripted = tabPages().find((wc) => wc.getURL().endsWith('/clients/scripted'))
+    await until(() => scripted && !scripted.isLoading())
+    const scriptedPage = scripted && await scripted.executeJavaScript(`({ api: typeof window.electronAPI, opener: window.opener !== null })`)
+    check('the script-opened tab is Electron\'s own page (it has an opener)', scriptedPage?.opener === true, JSON.stringify(scriptedPage))
+    check('the script-opened tab has the app preload (electronAPI)', scriptedPage?.api === 'object', JSON.stringify(scriptedPage))
+    check('the script-opened tab has native authority', !!scripted && security.validateSender({ sender: scripted, senderFrame: scripted.mainFrame }))
+    const blankTab = tabPages().find((wc) => wc.getURL().endsWith('/clients/2'))
+    check('a noopener tab still has the app preload', (await blankTab?.executeJavaScript('typeof window.electronAPI')) === 'object')
+    scripted?.close()
+    await until(() => !scripted || scripted.isDestroyed())
+    const windowsBeforeBlank = BrowserWindow.getAllWindows().length
+    await click(tabs.home, '#script-blank')
+    check('a script-opened blank page stays a window, not a tab', await until(() => BrowserWindow.getAllWindows().length === windowsBeforeBlank + 1))
+    const blankWindow = BrowserWindow.getAllWindows().find((window) => window !== host)
+    const blankApi = await blankWindow?.webContents.executeJavaScript('typeof window.electronAPI').catch((error) => String(error))
+    check('a script-opened blank page gets no app preload', blankApi === 'undefined', String(blankApi))
+    blankWindow?.destroy()
     tabs.selectHome()
 
     if (process.env.XDOTOOL) {
