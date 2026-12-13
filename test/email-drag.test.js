@@ -428,22 +428,25 @@ test('expiry makes the file undraggable first, then waits for a native drag in p
   const f = await fixture(t)
   await f.prepare()
   const [file] = await f.staged()
-  f.start()
+  assert.deepEqual(f.start(), { state: 'started' })
   await f.time.advance(RETAIN_MS)
   assert.equal(fs.existsSync(file), false)
   assert.deepEqual(f.start(), { state: 'preparing' }) // a new gesture prepares a fresh file
-  await tick()
+  // The file is on disk before it is ready (the internet mark comes after the write), so wait
+  // on the preparation itself: an identical prepare shares it and answers once it is ready.
+  assert.deepEqual(await f.prepare(), { state: 'ready' })
+  assert.equal(f.requests.length, 2, 'the shared preparation is the only refetch')
   const [fresh] = await f.staged()
   assert.notEqual(fresh, file)
+  assert.deepEqual(f.start(), { state: 'started' })
 
   // The deadline passes while Windows' nested drag loop is still running.
-  f.start()
   let duringDrag = null
   f.event.sender.onDrag = () => {
     void f.time.advance(RETAIN_MS) // the expiry callback runs now, inside the drag
     duringDrag = fs.existsSync(fresh)
   }
-  f.start()
+  assert.deepEqual(f.start(), { state: 'started' })
   assert.equal(duringDrag, true, 'pinned while the drag runs')
   await tick()
   assert.equal(fs.existsSync(fresh), false, 'deleted once the drag ends')
