@@ -18,11 +18,12 @@ function confirmLeave(dialog, owner) {
   return choice === 0
 }
 
-// Guards a standalone window's own page (email pop-outs and other windows;
-// tabs have their own guard in tab-window.js). Leave lets the page unload;
-// Stay keeps it and calls onStay, since a kept page also stops a quit.
-function guardWindowUnload({ window, dialog, onStay = () => {} }) {
-  window.webContents.on('will-prevent-unload', (event) => {
+// Guards a standalone window's page (email pop-outs and other windows; tabs
+// have their own guard in tab-window.js): the window's own page, or
+// `contents` shown in it (a pop-out in Desktop's frame). Leave lets the page
+// unload; Stay keeps it and calls onStay, since a kept page also stops a quit.
+function guardWindowUnload({ window, contents = window.webContents, dialog, onStay = () => {} }) {
+  contents.on('will-prevent-unload', (event) => {
     const owner = window.isDestroyed() ? undefined : window
     if (owner) {
       // Show the page the question is about.

@@ -27,6 +27,9 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
   const sessions = new WeakSet()
   // Set by the main window once it exists; null keeps plain pop-up windows.
   let tabHost = null
+  // Builds app pop-out windows with Desktop's frame (popout-window.js);
+  // null keeps them plain windows.
+  let popoutHost = null
   const isAppUrl = (value) => {
     const url = parseUrl(value)
     return !!url && ['http:', 'https:'].includes(url.protocol) &&
@@ -155,6 +158,28 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
           }),
         }
       }
+      // A form posted into a new window keeps the plain window, which sends
+      // the form's data. So does a link the browser opens itself (Shift+click:
+      // no window name and no features; Brinq's pop-outs name their window).
+      // Electron's own window keeps that navigation's origin and gesture; a
+      // page loaded here would not (Sec-Fetch-Site: none, measured on
+      // Electron 44.4.5).
+      const nativeOpen = !details.frameName && !details.features
+      if (privileged && popoutHost && !details.postBody && !nativeOpen) {
+        return {
+          action: 'allow',
+          // As below: an email pop-out with a draft outlives its opener.
+          outlivesOpener: true,
+          overrideBrowserWindowOptions: {
+            width: 1100, height: 700, autoHideMenuBar: true,
+            webPreferences: appPreferences(true, target),
+          },
+          // Desktop's own frame and header around the page (popout-window.js).
+          // Electron emits no did-create-window for a window made here, so
+          // the page is registered as that event would, before it loads.
+          createWindow: (options) => openPopout(options, target, details.referrer),
+        }
+      }
       if (privileged || presentationUrl(target)) {
         return {
           action: 'allow',
@@ -183,6 +208,22 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
     }
   }
 
+  // An app pop-out in Desktop's frame. Registered as did-create-window
+  // registers an app page (role 'app', owned by its window) before a page
+  // created here starts loading. A frame that cannot be built leaves the
+  // page in a plain window, registered the same way.
+  function openPopout(options, target, referrer) {
+    let opened
+    try {
+      opened = popoutHost.open({ options, webPreferences: appPreferences(true, target) })
+    } catch {
+      opened = popoutHost.openPlain({ options, webPreferences: appPreferences(true, target) })
+    }
+    register(opened.contents, 'app', undefined, opened.window)
+    if (!options.webContents) opened.contents.loadURL(target, { httpReferrer: referrer }).catch(() => {})
+    return opened.contents
+  }
+
   // Every live, validated app page: tabs and standalone app windows alike.
   function appContents() {
     return [...entries.keys()].filter((wc) => validateSender({ sender: wc, senderFrame: wc.mainFrame }))
@@ -205,6 +246,7 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
   return {
     register, reassign, validateSender, validateViewerSender, captureSender, appContents, isAppUrl,
     setTabHost(host) { tabHost = host },
+    setPopoutHost(host) { popoutHost = host },
   }
 }
 
