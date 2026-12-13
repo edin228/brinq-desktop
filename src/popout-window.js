@@ -83,6 +83,11 @@ function createPopoutWindows({
       pageView.setBackgroundColor(THEME_COLORS[theme].color)
       host.contentView.addChildView(headerView)
       host.contentView.addChildView(pageView)
+      // The first layout too: nothing below this can fail before the
+      // window is handed out.
+      const [width, height] = host.getContentSize()
+      headerView.setBounds({ x: 0, y: 0, width, height: STRIP_HEIGHT })
+      pageView.setBounds({ x: 0, y: STRIP_HEIGHT, width, height: Math.max(0, height - STRIP_HEIGHT) })
     } catch (error) {
       const quietly = (fn) => { try { fn() } catch {} }
       // The page Electron made stays open for the fallback window.
@@ -163,10 +168,15 @@ function createPopoutWindows({
       event.preventDefault()
       // Holding the window back stops Electron's quit; it resumes once the
       // page has closed, unless something (Stay) stopped the quit since.
-      quitClose = isQuitting()
+      const forQuit = isQuitting()
+      quitClose = forQuit
       // Right after a Stay, Chromium drops a new close request until the
-      // page has settled; wait that out instead of losing the close.
-      const closePage = () => { if (!page.isDestroyed()) page.close({ waitForBeforeUnload: true }) }
+      // page has settled; wait that out instead of losing the close. A
+      // close a quit asked for is dropped if that quit stopped meanwhile.
+      const closePage = () => {
+        if (page.isDestroyed() || (forQuit && !isQuitting())) return
+        page.close({ waitForBeforeUnload: true })
+      }
       const wait = stayedAt ? stayedAt + UNLOAD_SETTLE_MS - now() : 0
       if (wait > 0) setTimer(closePage, wait)
       else closePage()
@@ -194,7 +204,6 @@ function createPopoutWindows({
     for (const name of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore']) {
       host.on(name, relayout)
     }
-    layout()
 
     const record = { host, header, page, applyTheme, theme: () => theme }
     windows.set(host, record)

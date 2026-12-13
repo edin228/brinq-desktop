@@ -236,10 +236,18 @@ app.whenReady().then(async () => {
   shiftWin.destroy()
   } else console.log('SKIP Shift+click (XDOTOOL not set)')
 
-  // 9. The page's own window.close() closes its window.
-  await pageWc.executeJavaScript('window.close(); 1', true).catch(() => {})
-  check('page window.close() closes the pop-out', await until(() => host.isDestroyed()))
-  check('closed pop-out has no authority', !popouts.windowFor(pageWc))
+  // 9. The page's own window.close() closes its window (a fresh pop-out:
+  // step 8's quit may have closed the first one).
+  const known9 = new Set(hosts())
+  await run3(`window.open('/activity', 'close-test', 'width=700,height=500'); 1`)
+  await until(() => hosts().some((w) => !known9.has(w)))
+  const closeHost = hosts().find((w) => !known9.has(w))
+  const closePage = popouts.pageFor(closeHost)
+  await until(() => !closePage.isLoading() && closePage.getURL().endsWith('/activity'))
+  check('a live pop-out for window.close()', !!closeHost && !closeHost.isDestroyed())
+  await closePage.executeJavaScript('window.close(); 1', true).catch(() => {})
+  check('page window.close() closes the pop-out', await until(() => closeHost.isDestroyed()))
+  check('closed pop-out has no authority', !popouts.windowFor(closePage))
 
   // 10. Quit with Leave: the pop-out closes and the quit goes on to will-quit.
   const passed = results.filter(Boolean).length

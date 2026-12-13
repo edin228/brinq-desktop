@@ -52,7 +52,7 @@ function fakeContents(session, url = '') {
   return wc
 }
 
-function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false } = {}) {
+function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false, failLayout = false } = {}) {
   const clock = { now: 1000 }
   const timers = new Map()
   let timerId = 0
@@ -108,7 +108,10 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
       this.webPreferences = webPreferences
       views.push(this)
     }
-    setBounds(bounds) { this.bounds = bounds }
+    setBounds(bounds) {
+      if (failLayout) throw new Error('no layout')
+      this.bounds = bounds
+    }
     setBackgroundColor(color) { this.background = color }
   }
   // `choice`: 0 Leave, 1 Stay, or a list answered in order.
@@ -479,6 +482,30 @@ test('a close right after Stay waits for the page to settle instead of being los
   assert.equal(second.host.isDestroyed(), true)
 })
 
+test('a close a quit asked for, held after Stay, is dropped if that quit stopped meanwhile', () => {
+  const f = fixture({ choice: 1 })
+  const a = f.openPopout(`${BASE}/email/popout?id=1`)
+  a.page.veto = true
+  a.host.close()
+  assert.equal(f.app.stays, 1)
+  // A quit right away: A's close waits out the settle time.
+  f.app.quitting = true
+  f.clock.now += 50
+  a.host.close()
+  assert.equal(f.timers.size, 1)
+  // Meanwhile another page answers Stay: the quit stops.
+  f.app.quitting = false
+  f.runTimers()
+  assert.equal(a.page.closes.length, 1, 'no close after the quit stopped')
+  assert.equal(a.host.isDestroyed(), false)
+  // An ordinary close held the same way still goes ahead.
+  f.clock.now += 10
+  a.page.veto = false
+  a.host.close()
+  f.runTimers()
+  assert.equal(a.host.isDestroyed(), true)
+})
+
 test('a quit resumed by one pop-out is not resumed after another pop-out\'s Stay', () => {
   // The first draft is discarded (Leave), the second kept (Stay).
   const f = fixture({ choice: [0, 1] })
@@ -499,7 +526,7 @@ test('a quit resumed by one pop-out is not resumed after another pop-out\'s Stay
 })
 
 test('a frame that fails part way leaves no window, header or page behind', () => {
-  for (const failure of ['failHeader', 'failAttach']) {
+  for (const failure of ['failHeader', 'failAttach', 'failLayout']) {
     const f = fixture({ [failure]: true })
     const url = `${BASE}/email/popout?id=1`
     const guest = fakeContents(f.session, url)
