@@ -313,7 +313,7 @@ test('after an aborted navigation the page can prepare again; the old entry stay
   await tick()
   assert.equal(fs.existsSync(old), false)
   assert.deepEqual(f.start(), { state: 'preparing' }) // a new file is fetched; no late drag
-  await tick()
+  assert.deepEqual(await f.prepare(), { state: 'ready' }) // shares that preparation
   assert.deepEqual(f.start(), { state: 'started' })
   assert.equal(f.requests.length, 2)
 })
@@ -335,7 +335,8 @@ test('a missing staged file or a failing startDrag is reported; a re-prepare rec
   await f.prepare()
   await fsp.rm((await f.staged())[0])
   assert.deepEqual(f.start(), { state: 'preparing' })
-  await tick()
+  assert.deepEqual(await f.prepare(), { state: 'ready' }) // shares that re-prepare
+  assert.equal(f.requests.length, 2)
   assert.deepEqual(f.start(), { state: 'started' })
 
   const g = await fixture(t)
