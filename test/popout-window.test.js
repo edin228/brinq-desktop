@@ -506,6 +506,40 @@ test('a close a quit asked for, held after Stay, is dropped if that quit stopped
   assert.equal(a.host.isDestroyed(), true)
 })
 
+test('the wait after Stay uses a monotonic clock by default', () => {
+  // A wall clock set back an hour after Stay must not hold a close for an hour.
+  const realNow = Date.now
+  try {
+    const timers = []
+    const windows = []
+    class BrowserWindow extends EventEmitter {
+      constructor(options) {
+        super(); this.options = options; this.webContents = fakeContents(null); this.destroyed = false
+        this.contentView = { addChildView() {}, removeChildView() {} }; windows.push(this)
+      }
+      isDestroyed() { return this.destroyed }
+      getContentSize() { return [1100, 700] }
+      setTitle() {}
+      close() { let prevented = false; this.emit('close', { preventDefault() { prevented = true } }); if (!prevented && !this.destroyed) { this.destroyed = true; this.emit('closed') } }
+    }
+    class WebContentsView { constructor({ webContents } = {}) { this.webContents = webContents || fakeContents(null) } setBounds() {} setBackgroundColor() {} }
+    let stay = null
+    const popouts = createPopoutWindows({
+      electron: { BrowserWindow, WebContentsView }, headerUrl: HEADER, headerPreloadPath: HEADER_PRELOAD,
+      guardUnload: (_contents, _window, stayed) => { stay = stayed },
+      setTimer: (fn, ms) => timers.push(ms),
+    })
+    const { contents: page, window: host } = popouts.open({ options: {}, webPreferences: {} })
+    page.close = () => {}
+    stay()
+    Date.now = () => realNow() - 3600000
+    host.close()
+    assert.ok(timers.every((ms) => ms <= 250), `waits ${timers}`)
+  } finally {
+    Date.now = realNow
+  }
+})
+
 test('a quit resumed by one pop-out is not resumed after another pop-out\'s Stay', () => {
   // The first draft is discarded (Leave), the second kept (Stay).
   const f = fixture({ choice: [0, 1] })

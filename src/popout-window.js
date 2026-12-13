@@ -27,7 +27,9 @@ function createPopoutWindows({
   // `onStay` runs when the person keeps the page.
   guardUnload = (_contents, _window, _onStay) => {},
   isQuitting = () => false, requestQuit = () => {}, schedule = setImmediate,
-  setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now,
+  setTimer = setTimeout, clearTimer = clearTimeout,
+  // Monotonic: a wall-clock change must not stretch the wait after Stay.
+  now = () => performance.now(),
 }) {
   const windows = new Map()
   const byPage = new Map()
