@@ -1080,4 +1080,4 @@ function createTabWindow({
   }
 }
 
-module.exports = { createTabWindow, STRIP_HEIGHT, THEME_COLORS }
+module.exports = { createTabWindow, STRIP_HEIGHT, THEME_COLORS, UNLOAD_SETTLE_MS }

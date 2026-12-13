@@ -159,8 +159,13 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
         }
       }
       // A form posted into a new window keeps the plain window, which sends
-      // the form's data.
-      if (privileged && popoutHost && !details.postBody) {
+      // the form's data. So does a link the browser opens itself (Shift+click:
+      // no window name and no features; Brinq's pop-outs name their window).
+      // Electron's own window keeps that navigation's origin and gesture; a
+      // page loaded here would not (Sec-Fetch-Site: none, measured on
+      // Electron 44.4.5).
+      const nativeOpen = !details.frameName && !details.features
+      if (privileged && popoutHost && !details.postBody && !nativeOpen) {
         return {
           action: 'allow',
           // As below: an email pop-out with a draft outlives its opener.

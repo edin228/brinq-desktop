@@ -118,8 +118,8 @@ const popouts = createPopoutWindows({
   headerUrl: POPOUT_HEADER_URL,
   theme: () => config.getTheme(),
   // As for every other window's page (browser-window-created below).
-  guardUnload: (contents, window) => guardWindowUnload({
-    window, contents, dialog, onStay: () => { updates.cancelQuit(); startupTabs.resume() },
+  guardUnload: (contents, window, stayed) => guardWindowUnload({
+    window, contents, dialog, onStay: () => { stayed(); updates.cancelQuit(); startupTabs.resume() },
   }),
   isQuitting: () => !!app.isQuitting,
   requestQuit: () => app.quit(),

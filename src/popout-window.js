@@ -1,4 +1,4 @@
-const { STRIP_HEIGHT, THEME_COLORS } = require('./tab-window')
+const { STRIP_HEIGHT, THEME_COLORS, UNLOAD_SETTLE_MS } = require('./tab-window')
 const { pageTitle } = require('./tabs')
 
 // App pop-out windows (the activity window, email pop-outs, any Brinq page
@@ -23,10 +23,11 @@ function createPopoutWindows({
   icon, headerPreloadPath, headerUrl, platform = process.platform,
   // The theme a new pop-out starts with, until its page reports its own.
   theme: initialTheme = () => 'light',
-  // Asks before a page with unsaved work closes (unload-guard.js).
-  guardUnload = () => {},
+  // Asks before a page with unsaved work closes (unload-guard.js);
+  // `onStay` runs when the person keeps the page.
+  guardUnload = (_contents, _window, _onStay) => {},
   isQuitting = () => false, requestQuit = () => {}, schedule = setImmediate,
-  setTimer = setTimeout, clearTimer = clearTimeout,
+  setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now,
 }) {
   const windows = new Map()
   const byPage = new Map()
@@ -40,54 +41,65 @@ function createPopoutWindows({
   }
 
   // `options`: what Electron passes createWindow. `webPreferences`: the app
-  // page's preferences, for a page created here (a native link click).
+  // page's preferences, also for a page created here when Electron passes
+  // none (window-security keeps browser-opened links on Electron's path).
   // Returns the page and its window; the caller registers and loads the page.
   function open({ options = {}, webPreferences }) {
     let theme = isTheme(initialTheme()) ? initialTheme() : 'light'
     const overlay = () => ({ ...THEME_COLORS[theme], height: STRIP_HEIGHT })
-    const host = new BrowserWindow({
-      width: 1100, height: 700,
-      ...boundsOf(options),
-      icon,
-      title: 'Brinq',
-      autoHideMenuBar: true,
-      backgroundColor: THEME_COLORS[theme].color,
-      titleBarStyle: 'hidden',
-      ...(platform === 'darwin' ? {} : { titleBarOverlay: overlay() }),
-      // This page never loads; the header and the page are child views.
-      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webviewTag: false },
-    })
-    const headerView = new WebContentsView({
-      webPreferences: {
-        preload: headerPreloadPath, contextIsolation: true, nodeIntegration: false,
-        sandbox: true, webviewTag: false,
-      },
-    })
-    // Keep inherited sandbox flags, but never loosen the app preferences.
-    // A page Electron already made (a script open) takes them too, as a
-    // BrowserWindow given that page would apply them: without this its
-    // documents load with no app preload (measured on Electron 44.4.5).
-    const pagePreferences = { ...options.webPreferences, ...webPreferences }
-    let pageView
+    // Built as one step: anything that fails leaves no window or header
+    // behind, and the caller falls back to a plain window.
+    let host = null
+    let headerView = null
+    let pageView = null
     try {
+      host = new BrowserWindow({
+        width: 1100, height: 700,
+        ...boundsOf(options),
+        icon,
+        title: 'Brinq',
+        autoHideMenuBar: true,
+        backgroundColor: THEME_COLORS[theme].color,
+        titleBarStyle: 'hidden',
+        ...(platform === 'darwin' ? {} : { titleBarOverlay: overlay() }),
+        // This page never loads; the header and the page are child views.
+        webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webviewTag: false },
+      })
+      headerView = new WebContentsView({
+        webPreferences: {
+          preload: headerPreloadPath, contextIsolation: true, nodeIntegration: false,
+          sandbox: true, webviewTag: false,
+        },
+      })
+      // Keep inherited sandbox flags, but never loosen the app preferences.
+      // A page Electron already made (a script open) takes them too, as a
+      // BrowserWindow given that page would apply them: without this its
+      // documents load with no app preload (measured on Electron 44.4.5).
+      const pagePreferences = { ...options.webPreferences, ...webPreferences }
       pageView = options.webContents
         ? new WebContentsView({ webContents: options.webContents, webPreferences: pagePreferences })
         : new WebContentsView({ webPreferences: pagePreferences })
+      headerView.setBackgroundColor(THEME_COLORS[theme].color)
+      pageView.setBackgroundColor(THEME_COLORS[theme].color)
+      host.contentView.addChildView(headerView)
+      host.contentView.addChildView(pageView)
     } catch (error) {
-      try { if (!headerView.webContents.isDestroyed()) headerView.webContents.close() } catch {}
-      host.destroy()
+      const quietly = (fn) => { try { fn() } catch {} }
+      // The page Electron made stays open for the fallback window.
+      if (host && pageView) quietly(() => host.contentView.removeChildView(pageView))
+      if (pageView && !options.webContents) quietly(() => pageView.webContents.close())
+      if (headerView) quietly(() => headerView.webContents.close())
+      if (host) quietly(() => host.destroy())
       throw error
     }
     const header = headerView.webContents
     const page = pageView.webContents
-    headerView.setBackgroundColor(THEME_COLORS[theme].color)
-    pageView.setBackgroundColor(THEME_COLORS[theme].color)
-    host.contentView.addChildView(headerView)
-    host.contentView.addChildView(pageView)
 
     let title = ''
     let headerLoaded = false
     let quitClose = false
+    // When the person last chose Stay (see UNLOAD_SETTLE_MS).
+    let stayedAt = 0
     // The pending layout pass once a resize has settled (SETTLE_MS).
     let settle = null
     const alive = () => !host.isDestroyed()
@@ -135,7 +147,7 @@ function createPopoutWindows({
     // The page names its theme after each load (the app preload answers).
     page.on('did-finish-load', () => { if (!page.isDestroyed()) page.send('theme-request') })
 
-    guardUnload(page, host)
+    guardUnload(page, host, () => { stayedAt = now() })
 
     // Windows gives keyboard focus to the window's own page when it is
     // activated (Alt+Tab, the taskbar). That page is empty: give it back.
@@ -152,12 +164,18 @@ function createPopoutWindows({
       // Holding the window back stops Electron's quit; it resumes once the
       // page has closed, unless something (Stay) stopped the quit since.
       quitClose = isQuitting()
-      page.close({ waitForBeforeUnload: true })
+      // Right after a Stay, Chromium drops a new close request until the
+      // page has settled; wait that out instead of losing the close.
+      const closePage = () => { if (!page.isDestroyed()) page.close({ waitForBeforeUnload: true }) }
+      const wait = stayedAt ? stayedAt + UNLOAD_SETTLE_MS - now() : 0
+      if (wait > 0) setTimer(closePage, wait)
+      else closePage()
     })
     page.once('destroyed', () => {
       byPage.delete(page)
       if (alive()) host.close()
-      if (quitClose && isQuitting()) schedule(requestQuit)
+      // Asked again when it runs: a Stay elsewhere may have stopped the quit.
+      if (quitClose && isQuitting()) schedule(() => { if (isQuitting()) requestQuit() })
     })
     host.once('closed', () => {
       clearTimer(settle)

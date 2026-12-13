@@ -52,7 +52,8 @@ function fakeContents(session, url = '') {
   return wc
 }
 
-function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false } = {}) {
+function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false } = {}) {
+  const clock = { now: 1000 }
   const timers = new Map()
   let timerId = 0
   const session = { setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }
@@ -70,7 +71,13 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
       this.options = options
       this.webContents = options.webContents || fakeContents(session)
       this.children = []
-      this.contentView = { addChildView: (view) => this.children.push(view) }
+      this.contentView = {
+        addChildView: (view) => {
+          if (failAttach && this.children.length === 1) throw new Error('no attach')
+          this.children.push(view)
+        },
+        removeChildView: (view) => { this.children = this.children.filter((child) => child !== view) },
+      }
       this.destroyed = false
       this.titles = []
       this.overlays = []
@@ -96,6 +103,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
   class WebContentsView {
     constructor({ webContents, webPreferences } = {}) {
       if (failFrame && webContents) throw new Error('no view')
+      if (failHeader && webPreferences?.preload === HEADER_PRELOAD) throw new Error('no header')
       this.webContents = webContents || fakeContents(session)
       this.webPreferences = webPreferences
       views.push(this)
@@ -103,14 +111,16 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     setBounds(bounds) { this.bounds = bounds }
     setBackgroundColor(color) { this.background = color }
   }
-  const dialog = { showMessageBoxSync: (owner, options) => { dialogs.push([owner, options]); return choice } }
+  // `choice`: 0 Leave, 1 Stay, or a list answered in order.
+  const answers = Array.isArray(choice) ? [...choice] : null
+  const dialog = { showMessageBoxSync: (owner, options) => { dialogs.push([owner, options]); return answers ? answers.shift() : choice } }
   const popouts = createPopoutWindows({
     electron: { BrowserWindow, WebContentsView },
     icon: '/icon.ico', headerPreloadPath: HEADER_PRELOAD, headerUrl: HEADER, platform,
     theme: () => theme,
     guardUnload: guard
-      ? (contents, window) => guardWindowUnload({
-        window, contents, dialog, onStay: () => { app.stays++; app.quitting = false },
+      ? (contents, window, stayed) => guardWindowUnload({
+        window, contents, dialog, onStay: () => { stayed(); app.stays++; app.quitting = false },
       })
       : undefined,
     isQuitting: () => app.quitting,
@@ -118,6 +128,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     schedule: (fn) => queue.push(fn),
     setTimer: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId },
     clearTimer: (id) => timers.delete(id),
+    now: () => clock.now,
   })
   const runTimers = () => { const due = [...timers.values()]; timers.clear(); for (const { fn } of due) fn() }
   security.setPopoutHost(popouts)
@@ -137,7 +148,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     const [header, page] = host ? host.children.map((view) => view.webContents) : []
     return { result, contents, guest, host, header, page, headerView: host?.children[0], pageView: host?.children[1] }
   }
-  return { security, popouts, opener, openerWindow, app, flush, windows, views, dialogs, external, session, eventOf, openPopout, timers, runTimers }
+  return { security, popouts, opener, openerWindow, app, flush, windows, views, dialogs, external, session, eventOf, openPopout, timers, runTimers, clock }
 }
 
 test('a pop-out has the main window frame: no native title bar, themed window buttons, the header above the page', () => {
@@ -309,7 +320,7 @@ test('the page\'s authority ends with its window, as before', () => {
   assert.equal(f.security.validateSender(f.eventOf(page)), false)
 })
 
-test('a native link click: the page is made with app preferences, registered, then loaded with its referrer', () => {
+test('with no page from Electron, the page is made with app preferences, registered, then loaded with its referrer', () => {
   const f = fixture()
   const url = `${BASE}/clients/abc`
   const { contents, pageView } = f.openPopout(url, { guest: null })
@@ -380,6 +391,32 @@ test('a form posted into a new window keeps the plain window', () => {
   assert.equal(result.outlivesOpener, true)
 })
 
+test('a link the browser opens itself (Shift+click) keeps Electron\'s own window and navigation', () => {
+  const f = fixture()
+  const url = `${BASE}/clients/abc`
+  // Electron 44.4.5 details for a Shift+click on a Brinq link.
+  const result = f.opener.popup({ url, frameName: '', features: '', disposition: 'new-window', referrer: { url: `${BASE}/emails` } })
+  assert.equal(result.createWindow, undefined)
+  assert.deepEqual(result, {
+    action: 'allow',
+    outlivesOpener: true,
+    overrideBrowserWindowOptions: {
+      width: 1100, height: 700, autoHideMenuBar: true,
+      webPreferences: { preload: '/preload.js', contextIsolation: true, nodeIntegration: false, sandbox: true, webviewTag: false, javascript: true },
+    },
+  })
+  // Registered by did-create-window, as before.
+  const child = Object.assign(new EventEmitter(), { webContents: fakeContents(f.session, url), isDestroyed: () => false })
+  f.opener.emit('did-create-window', child, { url })
+  assert.equal(f.security.validateSender(f.eventOf(child.webContents), ['app']), true)
+  // Script opens carry a window name or features, and get the frame.
+  for (const details of [
+    { frameName: 'activity-demo', features: 'width=900,height=700', disposition: 'new-window' },
+    { frameName: 'email-1', features: '', disposition: 'foreground-tab' },
+    { frameName: '', features: 'popup', disposition: 'new-window' },
+  ]) assert.equal(typeof f.opener.popup({ url, ...details }).createWindow, 'function', JSON.stringify(details))
+})
+
 test('closing the opener never closes a pop-out (outlivesOpener)', () => {
   const f = fixture()
   const { result, page, host } = f.openPopout(`${BASE}/email/popout?id=1`)
@@ -417,6 +454,77 @@ test('the window buttons close through the page: Stay keeps the window, Leave cl
   assert.equal(header.isDestroyed(), false)
 })
 
+test('a close right after Stay waits for the page to settle instead of being lost', () => {
+  const f = fixture({ choice: 1 })
+  const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+  page.veto = true
+  host.close()
+  assert.equal(f.app.stays, 1)
+  assert.equal(page.closes.length, 1)
+  // Closed again at once: Chromium would drop this request, so it waits.
+  f.clock.now += 100
+  host.close()
+  assert.equal(page.closes.length, 1)
+  assert.equal(f.timers.size, 1)
+  assert.equal([...f.timers.values()][0].ms, 150)
+  page.veto = false
+  f.runTimers()
+  assert.deepEqual(page.closes.at(-1), { waitForBeforeUnload: true })
+  assert.equal(host.isDestroyed(), true)
+  // Later closes do not wait.
+  const later = fixture()
+  const second = later.openPopout()
+  later.clock.now += 10000
+  second.host.close()
+  assert.equal(second.host.isDestroyed(), true)
+})
+
+test('a quit resumed by one pop-out is not resumed after another pop-out\'s Stay', () => {
+  // The first draft is discarded (Leave), the second kept (Stay).
+  const f = fixture({ choice: [0, 1] })
+  const a = f.openPopout(`${BASE}/email/popout?id=1`)
+  const b = f.openPopout(`${BASE}/email/popout?id=2`)
+  a.page.veto = true
+  b.page.veto = true
+  f.app.quitting = true
+  a.host.close()
+  assert.equal(a.host.isDestroyed(), true)
+  // Before the resumed quit runs, the other draft answers Stay.
+  b.host.close()
+  assert.equal(f.dialogs.length, 2)
+  assert.equal(f.app.quitting, false)
+  f.flush()
+  assert.equal(f.app.quitRequests, 0)
+  assert.equal(b.host.isDestroyed(), false)
+})
+
+test('a frame that fails part way leaves no window, header or page behind', () => {
+  for (const failure of ['failHeader', 'failAttach']) {
+    const f = fixture({ [failure]: true })
+    const url = `${BASE}/email/popout?id=1`
+    const guest = fakeContents(f.session, url)
+    const result = f.opener.popup({ url, frameName: 'email', disposition: 'new-window' })
+    const contents = result.createWindow({ ...result.overrideBrowserWindowOptions, show: true, webContents: guest })
+    assert.equal(contents, guest, failure)
+    assert.equal(guest.isDestroyed(), false, `${failure}: the page Electron made stays for the fallback`)
+    const live = f.windows.filter((window) => !window.isDestroyed())
+    assert.equal(live.length, 1, failure)
+    assert.equal(live[0].options.titleBarStyle, undefined, `${failure}: a plain window`)
+    assert.equal(live[0].webContents, guest, failure)
+    for (const view of f.views) {
+      if (view.webContents !== guest) assert.equal(view.webContents.isDestroyed(), true, `${failure}: no orphaned header or page`)
+    }
+    assert.equal(f.security.validateSender(f.eventOf(guest), ['app']), true, failure)
+  }
+  // A native link click: the page made for the frame is closed too.
+  const f = fixture({ failAttach: true })
+  const url = `${BASE}/clients/abc`
+  const result = f.opener.popup({ url, frameName: 'c', disposition: 'new-window' })
+  const contents = result.createWindow({ ...result.overrideBrowserWindowOptions, show: true })
+  assert.equal(f.views.filter((view) => view.webContents !== contents).every((view) => view.webContents.isDestroyed()), true)
+  assert.deepEqual(contents.loads, [[url, { httpReferrer: undefined }]])
+})
+
 test('a page closing itself (its Close button) closes its window', () => {
   const f = fixture()
   const { host, page, header } = f.openPopout()
@@ -450,6 +558,7 @@ test('a quit reaches the page\'s unsaved-work prompt; Leave lets the quit go on,
   assert.equal(stay.app.quitRequests, 0)
   // Closed later, outside a quit: no quit.
   b.page.veto = false
+  stay.clock.now += 1000
   b.host.close()
   stay.flush()
   assert.equal(b.host.isDestroyed(), true)
