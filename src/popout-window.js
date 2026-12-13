@@ -1,0 +1,217 @@
+const { STRIP_HEIGHT, THEME_COLORS } = require('./tab-window')
+const { pageTitle } = require('./tabs')
+
+// App pop-out windows (the activity window, email pop-outs, any Brinq page
+// opened with window.open that is not a tab) get the main window's frame:
+// no native title bar, the themed window buttons over a slim Desktop header
+// that shows the Brinq mark and the page's title, and the page below it.
+//
+// Like a tab window, the window's own page stays empty: the header and the
+// page are child views. The header is a fixed local page with no app
+// privileges; it only receives the title and theme to show. The page keeps
+// the registration window-security gives it, which ends with this window.
+const isTheme = (value) => value === 'dark' || value === 'light'
+const BOUND_KEYS = ['x', 'y', 'width', 'height']
+// On Linux (X11) the last resize of a maximize can still report the old
+// size, with the new one in place about 100 ms later and no event for it
+// (measured on Electron 44.4.5 under openbox). The views are laid out again
+// once the size has settled.
+const SETTLE_MS = 250
+
+function createPopoutWindows({
+  electron: { BrowserWindow, WebContentsView },
+  icon, headerPreloadPath, headerUrl, platform = process.platform,
+  // The theme a new pop-out starts with, until its page reports its own.
+  theme: initialTheme = () => 'light',
+  // Asks before a page with unsaved work closes (unload-guard.js).
+  guardUnload = () => {},
+  isQuitting = () => false, requestQuit = () => {}, schedule = setImmediate,
+  setTimer = setTimeout, clearTimer = clearTimeout,
+}) {
+  const windows = new Map()
+  const byPage = new Map()
+
+  // Only the bounds the opening page asked for (window.open features) reach
+  // the frame; none of its other options do.
+  function boundsOf(options) {
+    const bounds = {}
+    for (const key of BOUND_KEYS) if (Number.isFinite(options?.[key])) bounds[key] = Math.round(options[key])
+    return bounds
+  }
+
+  // `options`: what Electron passes createWindow. `webPreferences`: the app
+  // page's preferences, for a page created here (a native link click).
+  // Returns the page and its window; the caller registers and loads the page.
+  function open({ options = {}, webPreferences }) {
+    let theme = isTheme(initialTheme()) ? initialTheme() : 'light'
+    const overlay = () => ({ ...THEME_COLORS[theme], height: STRIP_HEIGHT })
+    const host = new BrowserWindow({
+      width: 1100, height: 700,
+      ...boundsOf(options),
+      icon,
+      title: 'Brinq',
+      autoHideMenuBar: true,
+      backgroundColor: THEME_COLORS[theme].color,
+      titleBarStyle: 'hidden',
+      ...(platform === 'darwin' ? {} : { titleBarOverlay: overlay() }),
+      // This page never loads; the header and the page are child views.
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webviewTag: false },
+    })
+    const headerView = new WebContentsView({
+      webPreferences: {
+        preload: headerPreloadPath, contextIsolation: true, nodeIntegration: false,
+        sandbox: true, webviewTag: false,
+      },
+    })
+    // Keep inherited sandbox flags, but never loosen the app preferences.
+    // A page Electron already made (a script open) takes them too, as a
+    // BrowserWindow given that page would apply them: without this its
+    // documents load with no app preload (measured on Electron 44.4.5).
+    const pagePreferences = { ...options.webPreferences, ...webPreferences }
+    let pageView
+    try {
+      pageView = options.webContents
+        ? new WebContentsView({ webContents: options.webContents, webPreferences: pagePreferences })
+        : new WebContentsView({ webPreferences: pagePreferences })
+    } catch (error) {
+      try { if (!headerView.webContents.isDestroyed()) headerView.webContents.close() } catch {}
+      host.destroy()
+      throw error
+    }
+    const header = headerView.webContents
+    const page = pageView.webContents
+    headerView.setBackgroundColor(THEME_COLORS[theme].color)
+    pageView.setBackgroundColor(THEME_COLORS[theme].color)
+    host.contentView.addChildView(headerView)
+    host.contentView.addChildView(pageView)
+
+    let title = ''
+    let headerLoaded = false
+    let quitClose = false
+    // The pending layout pass once a resize has settled (SETTLE_MS).
+    let settle = null
+    const alive = () => !host.isDestroyed()
+
+    function layout() {
+      if (!alive()) return
+      const [width, height] = host.getContentSize()
+      headerView.setBounds({ x: 0, y: 0, width, height: STRIP_HEIGHT })
+      pageView.setBounds({ x: 0, y: STRIP_HEIGHT, width, height: Math.max(0, height - STRIP_HEIGHT) })
+    }
+
+    function pushHeader() {
+      if (!headerLoaded || header.isDestroyed()) return
+      header.send('popout:state', { platform, theme, title: pageTitle(title) || 'Brinq' })
+    }
+
+    function applyTheme(next) {
+      if (!isTheme(next) || !alive() || next === theme) return
+      theme = next
+      host.setBackgroundColor(THEME_COLORS[theme].color)
+      headerView.setBackgroundColor(THEME_COLORS[theme].color)
+      pageView.setBackgroundColor(THEME_COLORS[theme].color)
+      if (platform !== 'darwin') host.setTitleBarOverlay(overlay())
+      pushHeader()
+    }
+
+    // The header is a fixed local page: it never navigates or opens windows.
+    header.setWindowOpenHandler(() => ({ action: 'deny' }))
+    header.on('will-navigate', (event) => event.preventDefault())
+    header.on('will-redirect', (event) => event.preventDefault())
+    header.on('page-title-updated', (event) => event.preventDefault())
+    header.on('did-finish-load', () => { headerLoaded = true; pushHeader() })
+    header.on('did-start-loading', () => { headerLoaded = false })
+    const loadHeader = () => { if (alive() && !header.isDestroyed()) header.loadURL(`${headerUrl}#${theme}`).catch(() => {}) }
+    header.on('render-process-gone', () => schedule(loadHeader))
+
+    // The window keeps the page's own title (taskbar, Alt+Tab); the header
+    // shows it without the Brinq suffix, next to the mark.
+    host.on('page-title-updated', (event) => event.preventDefault())
+    page.on('page-title-updated', (_event, value) => {
+      title = typeof value === 'string' ? value : ''
+      if (alive()) host.setTitle(title.trim() || 'Brinq')
+      pushHeader()
+    })
+    // The page names its theme after each load (the app preload answers).
+    page.on('did-finish-load', () => { if (!page.isDestroyed()) page.send('theme-request') })
+
+    guardUnload(page, host)
+
+    // Windows gives keyboard focus to the window's own page when it is
+    // activated (Alt+Tab, the taskbar). That page is empty: give it back.
+    host.on('focus', () => schedule(() => {
+      if (alive() && !page.isDestroyed() && host.webContents.isFocused()) page.focus()
+    }))
+
+    // The window closes through its page, so the page's unsaved-work check
+    // runs first: the window buttons, Alt+F4 and a quit alike. Stay keeps
+    // the page and the window. A closed page closes its window.
+    host.on('close', (event) => {
+      if (page.isDestroyed()) return
+      event.preventDefault()
+      // Holding the window back stops Electron's quit; it resumes once the
+      // page has closed, unless something (Stay) stopped the quit since.
+      quitClose = isQuitting()
+      page.close({ waitForBeforeUnload: true })
+    })
+    page.once('destroyed', () => {
+      byPage.delete(page)
+      if (alive()) host.close()
+      if (quitClose && isQuitting()) schedule(requestQuit)
+    })
+    host.once('closed', () => {
+      clearTimer(settle)
+      windows.delete(host)
+      byPage.delete(page)
+      if (!header.isDestroyed()) header.close()
+      // Only a window destroyed outright still has its page here.
+      if (!page.isDestroyed()) page.close()
+    })
+
+    const relayout = () => {
+      layout()
+      clearTimer(settle)
+      settle = setTimer(() => { settle = null; layout() }, SETTLE_MS)
+    }
+    for (const name of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore']) {
+      host.on(name, relayout)
+    }
+    layout()
+
+    const record = { host, header, page, applyTheme, theme: () => theme }
+    windows.set(host, record)
+    byPage.set(page, record)
+    loadHeader()
+    return { contents: page, window: host }
+  }
+
+  // The window an app pop-out had before: Electron's own, native frame.
+  function openPlain({ options = {}, webPreferences }) {
+    const window = new BrowserWindow({
+      ...options, width: 1100, height: 700, ...boundsOf(options), autoHideMenuBar: true,
+      webPreferences: { ...options.webPreferences, ...webPreferences },
+    })
+    return { contents: window.webContents, window }
+  }
+
+  return {
+    open,
+    openPlain,
+    // Dialog and menu owner for a pop-out page; null for any other page.
+    windowFor: (contents) => {
+      const record = byPage.get(contents)
+      return record && !record.host.isDestroyed() ? record.host : null
+    },
+    // The page a pop-out window shows (the app menu's reload, zoom, devtools).
+    pageFor: (window) => {
+      const record = windows.get(window)
+      return record && !record.page.isDestroyed() ? record.page : null
+    },
+    // A pop-out page reported its theme: its window follows.
+    reportTheme(contents, value) { byPage.get(contents)?.applyTheme(value) },
+    themeOf: (window) => windows.get(window)?.theme() ?? null,
+    count: () => windows.size,
+  }
+}
+
+module.exports = { createPopoutWindows }

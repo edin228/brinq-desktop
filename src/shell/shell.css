@@ -407,3 +407,24 @@ svg {
 @media (max-width: 520px) {
   .drag { flex-basis: 12px; }
 }
+
+/* A pop-out window's header (popout.html): the Brinq mark and the page's
+   title on the strip's bar. All of it moves the window. */
+.popout-bar { gap: 8px; }
+
+.popout-mark {
+  display: block;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+}
+
+.popout-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-right: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

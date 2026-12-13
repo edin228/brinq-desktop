@@ -42,6 +42,7 @@ const { sanitizedLogger } = require('./update-log')
 const { guardWindowUnload } = require('./unload-guard')
 const { createTabWindow } = require('./tab-window')
 const { createTabWindows } = require('./tab-windows')
+const { createPopoutWindows } = require('./popout-window')
 const { createLinkMenu } = require('./link-menu')
 const { createNativeNotifier } = require('./native-notifications')
 const { installBrowserSignIn } = require('./browser-sign-in')
@@ -62,6 +63,8 @@ app.commandLine.appendSwitch('enable-features', 'BackdropFilter')
 const PRELOAD_PATH = path.join(__dirname, 'preload.js')
 const SHELL_PRELOAD_PATH = path.join(__dirname, 'shell-preload.js')
 const SHELL_URL = pathToFileURL(path.join(__dirname, 'shell', 'shell.html')).href
+const POPOUT_PRELOAD_PATH = path.join(__dirname, 'popout-preload.js')
+const POPOUT_HEADER_URL = pathToFileURL(path.join(__dirname, 'shell', 'popout.html')).href
 // Windows loads the matching ICO frame for each title bar and taskbar size;
 // a PNG window icon would be downscaled from 1024 px by the OS instead.
 const WINDOW_ICON_PATH = path.join(
@@ -106,6 +109,22 @@ const tabWindows = createTabWindows({
   canReceive: (window) => !saveDialogOwners.has(window),
 })
 windowSecurity.setTabHost(tabWindows)
+// App pop-out windows (activity, email pop-outs) get the main window's
+// themed frame and a Desktop header; their page sits below it.
+const popouts = createPopoutWindows({
+  electron: { BrowserWindow, WebContentsView },
+  icon: WINDOW_ICON_PATH,
+  headerPreloadPath: POPOUT_PRELOAD_PATH,
+  headerUrl: POPOUT_HEADER_URL,
+  theme: () => config.getTheme(),
+  // As for every other window's page (browser-window-created below).
+  guardUnload: (contents, window) => guardWindowUnload({
+    window, contents, dialog, onStay: () => { updates.cancelQuit(); startupTabs.resume() },
+  }),
+  isQuitting: () => !!app.isQuitting,
+  requestQuit: () => app.quit(),
+})
+windowSecurity.setPopoutHost(popouts)
 // Brinq quits only from its main window: while another Brinq window has
 // tabs, the quit is refused with a notice. Installed before the updater's
 // and startup tabs' before-quit listeners, so a refused quit saves nothing.
@@ -141,7 +160,7 @@ const linkMenu = createLinkMenu({
   clipboard,
   openTab: (args) => tabWindows.openTab(args),
   canOpenTab: () => tabWindows.canOpenTab(),
-  windowFor: (contents) => tabWindows.windowFor(contents) || BrowserWindow.fromWebContents(contents),
+  windowFor: (contents) => tabWindows.windowFor(contents) || popouts.windowFor(contents) || BrowserWindow.fromWebContents(contents),
 })
 app.on('web-contents-created', (_event, contents) => linkMenu.attach(contents))
 
@@ -406,8 +425,9 @@ const fileActions = createFileActions({
   security: windowSecurity,
   tempDir: BRINQ_TEMP_DIR,
   showSaveDialog: async (contents, options) => {
-    // A tab page belongs to its tab window, which fromWebContents cannot see.
-    const owner = tabWindows.windowFor(contents) || BrowserWindow.fromWebContents(contents)
+    // A tab or pop-out page belongs to its window, which fromWebContents
+    // cannot see.
+    const owner = tabWindows.windowFor(contents) || popouts.windowFor(contents) || BrowserWindow.fromWebContents(contents)
     if (!owner || owner.isDestroyed()) return { canceled: true }
     countUp(saveDialogs, contents)
     countUp(saveDialogOwners, owner)
@@ -971,7 +991,8 @@ function buildAppMenu() {
   const run = (action, apply) => (_item, window) => {
     const owner = window ? tabWindows.forHost(window) : null
     if (owner) return owner.dispatch(action)
-    const contents = window?.webContents
+    // A pop-out window's page is a view; its own page is empty.
+    const contents = (window && popouts.pageFor(window)) || window?.webContents
     if (contents && !contents.isDestroyed()) apply(contents)
   }
   const zoom = (delta) => (contents) => contents.setZoomLevel(delta === 0 ? 0 : contents.getZoomLevel() + delta)
@@ -1159,10 +1180,11 @@ ipcMain.on('email-listener-state', (event, channel, active) => {
 })
 
 // The app preload reports Brinq's theme; only the selected tab's report
-// repaints the header. The strip's own commands are checked in tab-window.
+// repaints the header. A pop-out window follows its own page. The strip's own commands are checked in tab-window.
 ipcMain.on('theme-changed', (event, theme) => {
   if (!validateSender(event)) return
   tabWindows.reportTheme(event.sender, theme)
+  popouts.reportTheme(event.sender, theme)
 })
 // A page names the tab its Ctrl/middle-click or Ctrl+Enter is about to open.
 // The page waits for this reply, so always answer, even on errors.
