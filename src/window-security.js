@@ -4,7 +4,28 @@ const { openAsTab } = require('./tabs')
 // the window that owns it is alive. Tab pages share the main window as owner.
 const APP_ROLES = ['main', 'app']
 const POPOUT_BOUNDS = { width: 1100, height: 700 }
+const POPOUT_MIN_SIZE = { width: 320, height: 240 }
 const RECT_KEYS = ['x', 'y', 'width', 'height']
+
+// Parses optional positive integer width/height from window.open features.
+// Values below POPOUT_MIN_SIZE or not plain base-10 integers are ignored so
+// popoutWindowBounds falls back to POPOUT_BOUNDS per missing dimension.
+function parsePopoutSize(features) {
+  if (typeof features !== 'string' || !features) return undefined
+  const size = {}
+  for (const rawToken of features.split(',')) {
+    const token = rawToken.trim()
+    const eq = token.indexOf('=')
+    if (eq === -1) continue
+    const key = token.slice(0, eq).trim().toLowerCase()
+    if (key !== 'width' && key !== 'height') continue
+    const rawValue = token.slice(eq + 1).trim()
+    if (!/^[0-9]+$/.test(rawValue)) continue
+    const value = Number(rawValue)
+    if (Number.isSafeInteger(value) && value >= POPOUT_MIN_SIZE[key]) size[key] = value
+  }
+  return size.width || size.height ? size : undefined
+}
 
 function isFiniteRect(rect) {
   return !!rect && RECT_KEYS.every((key) => Number.isFinite(rect[key]))
@@ -110,8 +131,8 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
     }
   }
 
-  function popoutBounds(wc) {
-    return popoutWindowBounds(openerWindow(wc), screen)
+  function popoutBounds(wc, size) {
+    return popoutWindowBounds(openerWindow(wc), screen, size)
   }
 
   function validateSender(event, roles = APP_ROLES) {
@@ -224,13 +245,14 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
       // page loaded here would not (Sec-Fetch-Site: none, measured on
       // Electron 44.4.5).
       const nativeOpen = !details.frameName && !details.features
+      const popoutSize = parsePopoutSize(details.features)
       if (privileged && popoutHost && !details.postBody && !nativeOpen) {
         return {
           action: 'allow',
           // As below: an email pop-out with a draft outlives its opener.
           outlivesOpener: true,
           overrideBrowserWindowOptions: {
-            ...popoutBounds(wc), autoHideMenuBar: true,
+            ...popoutBounds(wc, popoutSize), autoHideMenuBar: true,
             webPreferences: appPreferences(true, target),
           },
           // Desktop's own frame and header around the page (popout-window.js).
@@ -247,7 +269,7 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
           // draft) stays open when the tab that opened it closes.
           outlivesOpener: privileged,
           overrideBrowserWindowOptions: {
-            ...popoutBounds(wc), autoHideMenuBar: true,
+            ...popoutBounds(wc, popoutSize), autoHideMenuBar: true,
             webPreferences: appPreferences(privileged, target),
           },
         }
