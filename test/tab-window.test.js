@@ -54,9 +54,9 @@ function fakeContents(session, url = '') {
   return wc
 }
 
-function fixture({ platform = 'win32', theme = 'light', choice = 1, updateView, onUpdateCommand, onTabsChanged, registry = false } = {}) {
+function fixture({ platform = 'win32', theme = 'light', choice = 1, updateView, onUpdateCommand, onTabsChanged, registry = false, screen } = {}) {
   const session = { setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }
-  const security = createWindowSecurity({ baseUrl: BASE, preloadPath: '/preload.js', openExternal() {} })
+  const security = createWindowSecurity({ baseUrl: BASE, preloadPath: '/preload.js', openExternal() {}, screen })
   const queue = []
   const flush = () => { while (queue.length) queue.shift()() }
   const app = { quitting: false, quitRequests: 0, stopped: 0 }
@@ -327,12 +327,38 @@ test('tabs opened from Home stay beside it; opens from other windows append and 
 })
 
 test('an open after the window closed still gets an ordinary window', () => {
-  const f = fixture()
+  const screen = {
+    getDisplayMatching: (bounds) => bounds.x >= 3840
+      ? { workArea: { x: 3840, y: 0, width: 1920, height: 1040 } }
+      : { workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
+  }
+  const f = fixture({ screen })
+  // Live opener on screen 3 (e.g. a pop-out) while the tab window closed ->
+  // fallback window opens centered on screen 3.
+  const popout = f.fakeContents(f.session, `${BASE}/email/1`)
+  const popoutWindow = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    getBounds: () => ({ x: 3900, y: 50, width: 1100, height: 700 }),
+  })
+  f.security.register(popout, 'app', undefined, popoutWindow)
   f.host.close()
+  const positioned = f.tabs.openTab({ opener: popout, url: `${BASE}/clients/8`, options: { webPreferences: {} }, referrer: { url: '', policy: 'default' }, background: true })
+  const onScreen3 = f.windows.at(-1)
+  assert.equal(positioned, onScreen3.webContents)
+  assert.equal(onScreen3.options.x, 4250)
+  assert.equal(onScreen3.options.y, 170)
+  assert.equal(onScreen3.options.width, 1100)
+  assert.equal(onScreen3.options.height, 700)
+
+  // Opener whose window already closed -> falls back to default size with no x/y.
   const contents = f.tabs.openTab({ opener: f.tabs.home, url: `${BASE}/clients/9`, options: { webPreferences: {} }, referrer: { url: '', policy: 'default' }, background: true })
   const fallback = f.windows.at(-1)
   assert.notEqual(fallback, f.host)
   assert.equal(contents, fallback.webContents)
+  assert.equal(fallback.options.width, 1100)
+  assert.equal(fallback.options.height, 700)
+  assert.equal('x' in fallback.options, false)
+  assert.equal('y' in fallback.options, false)
   assert.deepEqual(contents.loads.map(([url]) => url), [`${BASE}/clients/9`])
 })
 

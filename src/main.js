@@ -78,6 +78,8 @@ const windowSecurity = createWindowSecurity({
   baseUrl: BASE_URL,
   preloadPath: PRELOAD_PATH,
   openExternal: (url) => shell.openExternal(url),
+  BrowserWindow,
+  screen,
 })
 
 // The main window hosts the tab strip; Home is its permanent base tab.
