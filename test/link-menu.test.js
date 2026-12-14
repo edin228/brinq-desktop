@@ -16,9 +16,15 @@ function fixture({ canOpenTab = true } = {}) {
   function page(role = 'main', url = `${BASE}/clients/one`) {
     const contents = new EventEmitter()
     const frame = { url, origin: new URL(url).origin, parent: null, detached: false }
+    const edits = []
     Object.assign(contents, {
-      mainFrame: frame, getURL: () => frame.url, isDestroyed: () => false, setWindowOpenHandler() {},
+      mainFrame: frame, focusedFrame: frame, getURL: () => frame.url, isDestroyed: () => false, setWindowOpenHandler() {},
       session: { setPermissionCheckHandler() {}, setPermissionRequestHandler() {} },
+      edits,
+      cut: () => edits.push('cut'),
+      copy: () => edits.push('copy'),
+      paste: () => edits.push('paste'),
+      selectAll: () => edits.push('selectAll'),
     })
     const window = Object.assign(new EventEmitter(), { webContents: contents, isDestroyed: () => false })
     if (role) security.register(contents, role, role === 'viewer' ? url : undefined, window)
@@ -105,4 +111,200 @@ test('Open in new tab does nothing when tabs cannot open by the time it is click
   canOpen = true
   menus[0][0].click()
   assert.equal(tabs.length, 1)
+})
+
+test('right-clicking an editable field shows Cut, Copy, Paste and Select All gated by editFlags on that contents', () => {
+  const f = fixture()
+  const main = f.page('main', `${BASE}/clients/one`)
+  const popout = f.page('app', `${BASE}/activity-window?new=1`)
+
+  f.click(popout, {
+    isEditable: true,
+    editFlags: { canCut: false, canCopy: false, canPaste: true, canSelectAll: true },
+  })
+  assert.equal(f.menus.length, 1)
+  assert.equal(f.menus[0].options.window, f.owner)
+  const [cut, copy, paste, sep, selectAll] = f.menus[0].template
+  assert.deepEqual(
+    [cut.label, copy.label, paste.label, sep.type, selectAll.label],
+    ['Cut', 'Copy', 'Paste', 'separator', 'Select All'],
+  )
+  assert.deepEqual(
+    [cut.enabled, copy.enabled, paste.enabled, selectAll.enabled],
+    [false, false, true, true],
+  )
+  assert.deepEqual(
+    [cut.registerAccelerator, copy.registerAccelerator, paste.registerAccelerator, selectAll.registerAccelerator],
+    [false, false, false, false],
+  )
+  // Disabled items are no-ops; enabled items act on the right-clicked pop-out contents only.
+  cut.click()
+  copy.click()
+  paste.click()
+  selectAll.click()
+  assert.deepEqual(popout.edits, ['paste', 'selectAll'])
+  assert.deepEqual(main.edits, [])
+
+  f.click(main, {
+    isEditable: true,
+    editFlags: { canCut: true, canCopy: true, canPaste: true, canSelectAll: true },
+  })
+  const [mCut, mCopy, mPaste, , mSelectAll] = f.menus[1].template
+  assert.deepEqual([mCut.enabled, mCopy.enabled, mPaste.enabled, mSelectAll.enabled], [true, true, true, true])
+  mCut.click()
+  mCopy.click()
+  mPaste.click()
+  mSelectAll.click()
+  assert.deepEqual(main.edits, ['cut', 'copy', 'paste', 'selectAll'])
+
+  // Missing editFlags fails closed (all four items disabled).
+  f.click(main, { isEditable: true })
+  const [dCut, dCopy, dPaste, , dSelectAll] = f.menus[2].template
+  assert.deepEqual([dCut.enabled, dCopy.enabled, dPaste.enabled, dSelectAll.enabled], [false, false, false, false])
+})
+
+test('right-clicking a non-editable selection offers Cut, Copy, Paste and Select All gated by editFlags', () => {
+  const f = fixture()
+  const app = f.page('app', `${BASE}/clients/one`)
+
+  f.click(app, { selectionText: 'POL-12345', editFlags: { canCut: false, canCopy: true, canPaste: false, canSelectAll: true } })
+  assert.equal(f.menus.length, 1)
+  const [cut, copy, paste, sep, selectAll] = f.menus[0].template
+  assert.deepEqual(
+    [cut.label, copy.label, paste.label, sep.type, selectAll.label],
+    ['Cut', 'Copy', 'Paste', 'separator', 'Select All'],
+  )
+  assert.deepEqual([cut.enabled, copy.enabled, paste.enabled, selectAll.enabled], [false, true, false, true])
+  cut.click()
+  copy.click()
+  paste.click()
+  selectAll.click()
+  assert.deepEqual(app.edits, ['copy', 'selectAll'])
+
+  // Selecting text over an external link also offers the edit menu with Copy enabled.
+  f.click(app, { linkURL: 'https://example.com', selectionText: 'example.com', editFlags: { canCopy: true } })
+  assert.equal(f.menus.length, 2)
+  assert.equal(f.menus[1].template[1].label, 'Copy')
+  assert.equal(f.menus[1].template[1].enabled, true)
+
+  // Missing editFlags fails closed (all four disabled); empty selection gets no menu.
+  f.click(app, { selectionText: 'POL-12345' })
+  assert.equal(f.menus.length, 3)
+  const [mCut, mCopy, mPaste, , mSelectAll] = f.menus[2].template
+  assert.deepEqual([mCut.enabled, mCopy.enabled, mPaste.enabled, mSelectAll.enabled], [false, false, false, false])
+  f.click(app, { selectionText: '', editFlags: { canCopy: true, canSelectAll: true } })
+  assert.equal(f.menus.length, 3)
+})
+
+test('editable field inside an app link shows the edit menu; non-editable app link keeps the link menu', () => {
+  const f = fixture()
+  const app = f.page('main', `${BASE}/clients/one`)
+
+  f.click(app, {
+    isEditable: true,
+    linkURL: `${BASE}/clients/2`,
+    editFlags: { canCut: false, canCopy: false, canPaste: true, canSelectAll: false },
+  })
+  assert.equal(f.menus.length, 1)
+  assert.deepEqual(
+    f.menus[0].template.filter((i) => i.label).map((i) => i.label),
+    ['Cut', 'Copy', 'Paste', 'Select All'],
+  )
+  f.menus[0].template[2].click()
+  assert.deepEqual(app.edits, ['paste'])
+
+  f.click(app, {
+    isEditable: false,
+    linkURL: `${BASE}/clients/2`,
+    selectionText: 'Client Two',
+    editFlags: { canCopy: true },
+  })
+  assert.equal(f.menus.length, 2)
+  assert.deepEqual(f.menus[1].template.map((i) => i.label), ['Open in new tab', 'Copy link'])
+})
+
+test('no edit or selection menu for subframes or non-app documents', () => {
+  const f = fixture()
+  const app = f.page('main', `${BASE}/clients/one`)
+  const allFlags = { canCut: true, canCopy: true, canPaste: true, canSelectAll: true }
+
+  // Subframe or missing frame
+  f.click(app, { isEditable: true, editFlags: allFlags, frame: { url: `${BASE}/frame` } })
+  f.click(app, { isEditable: true, editFlags: allFlags, frame: null })
+  f.click(app, { selectionText: 'secret', editFlags: allFlags, frame: { url: `${BASE}/frame` } })
+  f.click(app, { selectionText: 'secret', editFlags: allFlags, frame: null })
+
+  // Unregistered, viewer, presentation
+  const unregistered = f.page(null)
+  const viewer = f.page('viewer', `${BASE}/email/file-viewer?viewerId=v`)
+  const presentation = f.page('presentation', 'about:blank')
+  for (const contents of [unregistered, viewer, presentation]) {
+    f.click(contents, { isEditable: true, editFlags: allFlags })
+    f.click(contents, { selectionText: 'text', editFlags: allFlags })
+  }
+  assert.equal(f.menus.length, 0)
+})
+
+test('an edit or selection menu left open while its page navigated or closed does nothing', () => {
+  const f = fixture()
+  const contents = f.page('app', `${BASE}/activity-window?new=1`)
+  const allFlags = { canCut: true, canCopy: true, canPaste: true, canSelectAll: true }
+
+  f.click(contents, { isEditable: true, editFlags: allFlags })
+  const [cut, copy, paste, , selectAll] = f.menus[0].template
+  f.click(contents, { selectionText: 'hello', editFlags: allFlags })
+  const [, selCopy, , , selAll] = f.menus[1].template
+
+  contents.emit('did-start-navigation', {}, `${BASE}/emails`, false, true)
+  contents.emit('did-frame-navigate', {}, `${BASE}/emails`, 200, 'OK', true)
+
+  cut.click()
+  copy.click()
+  paste.click()
+  selectAll.click()
+  selCopy.click()
+  selAll.click()
+  assert.deepEqual(contents.edits, [])
+
+  // Fresh menu on the new document works until the contents is destroyed.
+  f.click(contents, { isEditable: true, editFlags: allFlags })
+  const [, , freshPaste] = f.menus[2].template
+  contents.emit('destroyed')
+  freshPaste.click()
+  assert.deepEqual(contents.edits, [])
+})
+
+test('edit commands do nothing if focus moves to a subframe or away while the menu is open', () => {
+  const f = fixture()
+  const contents = f.page('app', `${BASE}/activity-window?new=1`)
+  const allFlags = { canCut: true, canCopy: true, canPaste: true, canSelectAll: true }
+
+  f.click(contents, { isEditable: true, editFlags: allFlags })
+  const [cut, copy, paste, , selectAll] = f.menus[0].template
+  f.click(contents, { selectionText: 'hello', editFlags: allFlags })
+  const [, selCopy, , , selAll] = f.menus[1].template
+
+  // Focus shifts to an iframe while the menu is open.
+  contents.focusedFrame = { url: `${BASE}/embed`, origin: BASE, parent: contents.mainFrame, detached: false }
+  cut.click()
+  copy.click()
+  paste.click()
+  selectAll.click()
+  selCopy.click()
+  selAll.click()
+  assert.deepEqual(contents.edits, [])
+
+  // No frame focused at all.
+  contents.focusedFrame = null
+  paste.click()
+  selCopy.click()
+  selAll.click()
+  assert.deepEqual(contents.edits, [])
+
+  // Returning focus to the original top frame restores dispatch.
+  contents.focusedFrame = contents.mainFrame
+  paste.click()
+  selCopy.click()
+  selAll.click()
+  assert.deepEqual(contents.edits, ['paste', 'copy', 'selectAll'])
 })
