@@ -86,7 +86,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     isMinimized() { return false }
     restore() {}
     show() { this.shown = (this.shown || 0) + 1 }
-    getContentSize() { return [1100, 700] }
+    getContentSize() { return [this.options.width ?? 1100, this.options.height ?? 700] }
     setTitle(title) { this.titles.push(title) }
     setBackgroundColor(color) { this.background = color }
     setTitleBarOverlay(options) { this.overlays.push(options) }
@@ -163,7 +163,7 @@ test('a pop-out has the main window frame: no native title bar, themed window bu
       assert.deepEqual(host.options.titleBarOverlay, { ...THEME_COLORS[theme], height: STRIP_HEIGHT })
       assert.equal(host.options.backgroundColor, THEME_COLORS[theme].color)
       assert.equal(host.options.autoHideMenuBar, true)
-      assert.equal(host.options.width, 1100)
+      assert.equal(host.options.width, 900)
       assert.equal(host.options.height, 700)
       // The window's own page never loads anything and has no preload.
       assert.equal(host.options.webPreferences.preload, undefined)
@@ -176,8 +176,8 @@ test('a pop-out has the main window frame: no native title bar, themed window bu
         preload: '/preload.js', contextIsolation: true, nodeIntegration: false, sandbox: true,
         webviewTag: false, javascript: true,
       })
-      assert.deepEqual(headerView.bounds, { x: 0, y: 0, width: 1100, height: STRIP_HEIGHT })
-      assert.deepEqual(pageView.bounds, { x: 0, y: STRIP_HEIGHT, width: 1100, height: 700 - STRIP_HEIGHT })
+      assert.deepEqual(headerView.bounds, { x: 0, y: 0, width: 900, height: STRIP_HEIGHT })
+      assert.deepEqual(pageView.bounds, { x: 0, y: STRIP_HEIGHT, width: 900, height: 700 - STRIP_HEIGHT })
       assert.equal(headerView.background, THEME_COLORS[theme].color)
       assert.equal(pageView.background, THEME_COLORS[theme].color)
     }
@@ -271,7 +271,7 @@ test('registration gives the page exactly what did-create-window gave it', () =>
     const opener = fakeContents(session, `${BASE}/emails`)
     const openerWindow = Object.assign(new EventEmitter(), { isDestroyed: () => false })
     security.register(opener, 'main', undefined, openerWindow)
-    const result = opener.popup({ url, frameName: 'email', disposition: 'new-window' })
+    const result = opener.popup({ url, frameName: 'email', features: 'width=900,height=700', disposition: 'new-window' })
     const child = Object.assign(new EventEmitter(), { webContents: fakeContents(session, url), destroyed: false })
     child.isDestroyed = () => child.destroyed
     opener.emit('did-create-window', child, { url })
@@ -725,22 +725,28 @@ test('the standalone unload guard can watch a page shown in a window', () => {
   assert.equal(stays, 1)
 })
 
-test('a framed pop-out and its plain fallback open centered on the opener display', () => {
+test('a framed pop-out and its plain fallback open centered on the opener display at the requested or default size', () => {
   const secondary = { workArea: { x: 3840, y: 0, width: 1920, height: 1040 } }
   const screen = { getDisplayMatching: () => secondary }
   const f = fixture({ screen })
   f.openerWindow.getBounds = () => ({ x: 3900, y: 50, width: 1200, height: 800 })
-  const { host } = f.openPopout(`${BASE}/activity-window?id=1`)
-  assert.equal(host.options.x, 4250)
-  assert.equal(host.options.y, 170)
-  assert.equal(host.options.width, 1100)
-  assert.equal(host.options.height, 700)
+  const { host } = f.openPopout(`${BASE}/activity-window?id=1`, { details: { features: 'width=620,height=900' } })
+  assert.equal(host.options.x, 4490)
+  assert.equal(host.options.y, 70)
+  assert.equal(host.options.width, 620)
+  assert.equal(host.options.height, 900)
+
+  const unsized = f.openPopout(`${BASE}/activity-window?id=3`, { details: { features: 'popup' } })
+  assert.equal(unsized.host.options.x, 4250)
+  assert.equal(unsized.host.options.y, 170)
+  assert.equal(unsized.host.options.width, 1100)
+  assert.equal(unsized.host.options.height, 700)
 
   const fallback = fixture({ failFrame: true, screen })
   fallback.openerWindow.getBounds = () => ({ x: 3900, y: 50, width: 1200, height: 800 })
-  const plain = fallback.openPopout(`${BASE}/activity-window?id=2`)
-  assert.equal(plain.host.options.x, 4250)
-  assert.equal(plain.host.options.y, 170)
-  assert.equal(plain.host.options.width, 1100)
-  assert.equal(plain.host.options.height, 700)
+  const plain = fallback.openPopout(`${BASE}/activity-window?id=2`, { details: { features: 'width=620,height=900' } })
+  assert.equal(plain.host.options.x, 4490)
+  assert.equal(plain.host.options.y, 70)
+  assert.equal(plain.host.options.width, 620)
+  assert.equal(plain.host.options.height, 900)
 })

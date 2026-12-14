@@ -394,10 +394,10 @@ test('setWindowOpenHandler places framed and plain pop-outs on the opener displa
   const plain = f.wc.popup({ url, frameName: 'brinq-activity-1', features: 'popup,width=840,height=860', disposition: 'new-window' })
   assert.equal(plain.action, 'allow')
   assert.equal(plain.outlivesOpener, true)
-  assert.equal(plain.overrideBrowserWindowOptions.x, 4250)
-  assert.equal(plain.overrideBrowserWindowOptions.y, 170)
-  assert.equal(plain.overrideBrowserWindowOptions.width, 1100)
-  assert.equal(plain.overrideBrowserWindowOptions.height, 700)
+  assert.equal(plain.overrideBrowserWindowOptions.x, 4380)
+  assert.equal(plain.overrideBrowserWindowOptions.y, 90)
+  assert.equal(plain.overrideBrowserWindowOptions.width, 840)
+  assert.equal(plain.overrideBrowserWindowOptions.height, 860)
   assert.equal(plain.overrideBrowserWindowOptions.autoHideMenuBar, true)
   assert.equal(plain.overrideBrowserWindowOptions.webPreferences.sandbox, true)
 
@@ -406,16 +406,16 @@ test('setWindowOpenHandler places framed and plain pop-outs on the opener displa
   const framed = f.wc.popup({ url, frameName: 'brinq-activity-2', features: 'popup,width=840,height=860', disposition: 'new-window' })
   assert.equal(framed.action, 'allow')
   assert.equal(framed.outlivesOpener, true)
-  assert.equal(framed.overrideBrowserWindowOptions.x, 4250)
-  assert.equal(framed.overrideBrowserWindowOptions.y, 170)
-  assert.equal(framed.overrideBrowserWindowOptions.width, 1100)
-  assert.equal(framed.overrideBrowserWindowOptions.height, 700)
+  assert.equal(framed.overrideBrowserWindowOptions.x, 4380)
+  assert.equal(framed.overrideBrowserWindowOptions.y, 90)
+  assert.equal(framed.overrideBrowserWindowOptions.width, 840)
+  assert.equal(framed.overrideBrowserWindowOptions.height, 860)
 
-  // No opener window -> no x/y.
+  // No opener window -> requested size with no x/y.
   fromWcWindow = null
   const noOpener = f.wc.popup({ url, frameName: 'brinq-activity-3', features: 'popup,width=840,height=860', disposition: 'new-window' })
-  assert.equal(noOpener.overrideBrowserWindowOptions.width, 1100)
-  assert.equal(noOpener.overrideBrowserWindowOptions.height, 700)
+  assert.equal(noOpener.overrideBrowserWindowOptions.width, 840)
+  assert.equal(noOpener.overrideBrowserWindowOptions.height, 860)
   assert.equal('x' in noOpener.overrideBrowserWindowOptions, false)
   assert.equal('y' in noOpener.overrideBrowserWindowOptions, false)
 
@@ -438,4 +438,92 @@ test('setWindowOpenHandler places framed and plain pop-outs on the opener displa
   assert.equal(onSmall.overrideBrowserWindowOptions.y, 1080)
   assert.equal(onSmall.overrideBrowserWindowOptions.width, 800)
   assert.equal(onSmall.overrideBrowserWindowOptions.height, 600)
+})
+
+test('setWindowOpenHandler honours requested pop-out size, clamps oversized requests, and falls back for missing, invalid or tiny values', () => {
+  const screen = stubScreen([
+    { workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: 1920, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: 0, y: 1080, width: 800, height: 600 } },
+  ])
+  const url = 'http://localhost:3004/activity-window?new=1'
+  const openerWindow = { getBounds: () => ({ x: 2000, y: 40, width: 1200, height: 800 }), isDestroyed: () => false }
+  const BrowserWindow = { fromWebContents: () => openerWindow }
+
+  for (const withHost of [false, true]) {
+    const f = fixture('main', 'http://localhost:3004/emails', { BrowserWindow, screen })
+    if (withHost) {
+      f.policy.setPopoutHost({ open: () => ({ contents: f.windowAt(url).webContents, window: f.windowAt(url) }), openPlain: () => {} })
+    }
+    const open = (features) => f.wc.popup({ url, frameName: 'brinq-activity', features, disposition: 'new-window' }).overrideBrowserWindowOptions
+
+    // Requested size (620x900) centered on opener's display (1920,0 1920x1040).
+    const sized = open('width=620,height=900')
+    assert.equal(sized.x, 2570)
+    assert.equal(sized.y, 70)
+    assert.equal(sized.width, 620)
+    assert.equal(sized.height, 900)
+
+    // Case-insensitive, whitespace-padded, minimum boundary, and single-axis requests.
+    const spaced = open('popup, WIDTH = 620 , HEIGHT = 900 ')
+    assert.equal(spaced.width, 620)
+    assert.equal(spaced.height, 900)
+
+    const minSize = open('width=320,height=240')
+    assert.equal(minSize.x, 2720)
+    assert.equal(minSize.y, 400)
+    assert.equal(minSize.width, 320)
+    assert.equal(minSize.height, 240)
+
+    const widthOnly = open('width=620')
+    assert.equal(widthOnly.width, 620)
+    assert.equal(widthOnly.height, 700)
+
+    const heightOnly = open('height=900')
+    assert.equal(heightOnly.width, 1100)
+    assert.equal(heightOnly.height, 900)
+
+    const oneTiny = open('width=620,height=100')
+    assert.equal(oneTiny.width, 620)
+    assert.equal(oneTiny.height, 700)
+
+    // Oversized request is clamped to the opener display's workArea.
+    const oversized = open('width=4000,height=3000')
+    assert.equal(oversized.x, 1920)
+    assert.equal(oversized.y, 0)
+    assert.equal(oversized.width, 1920)
+    assert.equal(oversized.height, 1040)
+
+    // Missing, invalid, or tiny values fall back to 1100x700 centered on the opener display.
+    for (const features of [
+      undefined,
+      '',
+      'popup',
+      'width=319,height=239',
+      'width=100,height=100',
+      'width=0,height=-500',
+      'width=abc,height=NaN',
+      'width=620.5,height=900px',
+      'width=1e3,height=99999999999999999999',
+      'width=620=extra,height=',
+    ]) {
+      const fallback = open(features)
+      assert.equal(fallback.x, 2330, String(features))
+      assert.equal(fallback.y, 170, String(features))
+      assert.equal(fallback.width, 1100, String(features))
+      assert.equal(fallback.height, 700, String(features))
+    }
+  }
+
+  // Tall request on a smaller workArea clamps only the oversized axis.
+  const smallOpener = { getBounds: () => ({ x: 20, y: 1100, width: 700, height: 500 }), isDestroyed: () => false }
+  const smallFixture = fixture('main', 'http://localhost:3004/emails', {
+    BrowserWindow: { fromWebContents: () => smallOpener },
+    screen,
+  })
+  const clamped = smallFixture.wc.popup({ url, frameName: 'brinq-activity', features: 'width=620,height=900', disposition: 'new-window' }).overrideBrowserWindowOptions
+  assert.equal(clamped.x, 90)
+  assert.equal(clamped.y, 1080)
+  assert.equal(clamped.width, 620)
+  assert.equal(clamped.height, 600)
 })
