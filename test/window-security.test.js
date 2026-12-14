@@ -1,11 +1,11 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
-const { createWindowSecurity, resolveBaseUrl } = require('../src/window-security')
+const { createWindowSecurity, resolveBaseUrl, popoutWindowBounds } = require('../src/window-security')
 
-function fixture(role = 'main', url = 'http://localhost:3004/emails') {
+function fixture(role = 'main', url = 'http://localhost:3004/emails', extra = {}) {
   const external = []
-  const policy = createWindowSecurity({ baseUrl: 'http://localhost:3004', preloadPath: '/preload.js', openExternal: url => external.push(url) })
+  const policy = createWindowSecurity({ baseUrl: 'http://localhost:3004', preloadPath: '/preload.js', openExternal: url => external.push(url), ...extra })
   const session = {
     setPermissionCheckHandler(fn) { this.check = fn },
     setPermissionRequestHandler(fn) { this.request = fn },
@@ -309,4 +309,133 @@ test('while Brinq quits, a page cannot open a tab: refused before Electron prepa
   assert.equal(f.wc.popup({ ...open, frameName: 'email-1', features: 'width=900' }).action, 'allow')
   quitting = false
   assert.equal(f.wc.popup(open).action, 'allow')
+})
+
+function stubScreen(displays) {
+  const areaOverlap = (a, b) =>
+    Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) *
+    Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y))
+  const calls = []
+  return {
+    calls,
+    getDisplayMatching(rect) {
+      calls.push(rect)
+      let best = displays[0]
+      let bestOverlap = -1
+      for (const display of displays) {
+        const overlap = areaOverlap(rect, display.bounds || display.workArea)
+        if (overlap > bestOverlap) { best = display; bestOverlap = overlap }
+      }
+      return best
+    },
+  }
+}
+
+test('pop-out bounds center on the opener display, pick the display with most overlap, clamp small workAreas, and fall back when no opener', () => {
+  const screen = stubScreen([
+    { workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: 1920, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: 3840, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: -1920, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: 0, y: 1080, width: 800, height: 600 } },
+    { workArea: { x: 800, y: 1080, width: 900, height: 1200 } },
+  ])
+  const win = (bounds, destroyed = false) => ({ getBounds: () => bounds, isDestroyed: () => destroyed })
+
+  // Opener on secondary display (screen 3) -> centered there.
+  assert.deepEqual(
+    popoutWindowBounds(win({ x: 3900, y: 50, width: 1200, height: 800 }), screen),
+    { x: 4250, y: 170, width: 1100, height: 700 },
+  )
+  // Negative-coordinate secondary display (left of primary).
+  assert.deepEqual(
+    popoutWindowBounds(win({ x: -1800, y: 100, width: 1200, height: 800 }), screen),
+    { x: -1510, y: 170, width: 1100, height: 700 },
+  )
+  // Opener straddling primary and screen 2, mostly on screen 2 -> centered on screen 2.
+  assert.deepEqual(
+    popoutWindowBounds(win({ x: 1720, y: 100, width: 1200, height: 800 }), screen),
+    { x: 2330, y: 170, width: 1100, height: 700 },
+  )
+  // Small workArea (both dimensions smaller than 1100x700) -> clamped to workArea.
+  assert.deepEqual(
+    popoutWindowBounds(win({ x: 50, y: 1100, width: 700, height: 500 }), screen),
+    { x: 0, y: 1080, width: 800, height: 600 },
+  )
+  // Portrait small workArea (narrower than 1100, taller than 700) -> width clamped, height centered.
+  assert.deepEqual(
+    popoutWindowBounds(win({ x: 820, y: 1100, width: 800, height: 900 }), screen),
+    { x: 800, y: 1330, width: 900, height: 700 },
+  )
+  // No opener or destroyed opener -> default size with no x/y.
+  for (const opener of [null, undefined, win({ x: 3900, y: 50, width: 1200, height: 800 }, true)]) {
+    const fallback = popoutWindowBounds(opener, screen)
+    assert.deepEqual(fallback, { width: 1100, height: 700 })
+    assert.equal('x' in fallback, false)
+    assert.equal('y' in fallback, false)
+  }
+})
+
+test('setWindowOpenHandler places framed and plain pop-outs on the opener display, including WebContentsView tabs and reassigned tabs', () => {
+  const screen = stubScreen([
+    { workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: 3840, y: 0, width: 1920, height: 1040 } },
+    { workArea: { x: 0, y: 1080, width: 800, height: 600 } },
+  ])
+
+  // 1. Plain window resolved via BrowserWindow.fromWebContents (when owner lacks getBounds).
+  const openerRect = { x: 3900, y: 40, width: 1200, height: 800 }
+  let fromWcWindow = { getBounds: () => openerRect, isDestroyed: () => false }
+  const BrowserWindow = { fromWebContents: (wc) => (wc === f.wc ? fromWcWindow : null) }
+  const f = fixture('main', 'http://localhost:3004/emails', { BrowserWindow, screen })
+  const url = 'http://localhost:3004/activity-window?id=1'
+
+  // Plain pop-out path (no popoutHost).
+  const plain = f.wc.popup({ url, frameName: 'brinq-activity-1', features: 'popup,width=840,height=860', disposition: 'new-window' })
+  assert.equal(plain.action, 'allow')
+  assert.equal(plain.outlivesOpener, true)
+  assert.equal(plain.overrideBrowserWindowOptions.x, 4250)
+  assert.equal(plain.overrideBrowserWindowOptions.y, 170)
+  assert.equal(plain.overrideBrowserWindowOptions.width, 1100)
+  assert.equal(plain.overrideBrowserWindowOptions.height, 700)
+  assert.equal(plain.overrideBrowserWindowOptions.autoHideMenuBar, true)
+  assert.equal(plain.overrideBrowserWindowOptions.webPreferences.sandbox, true)
+
+  // Framed pop-out path (with popoutHost).
+  f.policy.setPopoutHost({ open: () => ({ contents: f.windowAt(url).webContents, window: f.windowAt(url) }), openPlain: () => {} })
+  const framed = f.wc.popup({ url, frameName: 'brinq-activity-2', features: 'popup,width=840,height=860', disposition: 'new-window' })
+  assert.equal(framed.action, 'allow')
+  assert.equal(framed.outlivesOpener, true)
+  assert.equal(framed.overrideBrowserWindowOptions.x, 4250)
+  assert.equal(framed.overrideBrowserWindowOptions.y, 170)
+  assert.equal(framed.overrideBrowserWindowOptions.width, 1100)
+  assert.equal(framed.overrideBrowserWindowOptions.height, 700)
+
+  // No opener window -> no x/y.
+  fromWcWindow = null
+  const noOpener = f.wc.popup({ url, frameName: 'brinq-activity-3', features: 'popup,width=840,height=860', disposition: 'new-window' })
+  assert.equal(noOpener.overrideBrowserWindowOptions.width, 1100)
+  assert.equal(noOpener.overrideBrowserWindowOptions.height, 700)
+  assert.equal('x' in noOpener.overrideBrowserWindowOptions, false)
+  assert.equal('y' in noOpener.overrideBrowserWindowOptions, false)
+
+  // 2. WebContentsView tab (BrowserWindow.fromWebContents returns null): uses
+  //    registered owner window, and follows reassign to another display.
+  const tabFixture = fixture('app', 'http://localhost:3004/clients/1', {
+    BrowserWindow: { fromWebContents: () => null },
+    screen,
+  })
+  tabFixture.window.getBounds = () => ({ x: 3900, y: 40, width: 1200, height: 800 })
+  const onScreen3 = tabFixture.wc.popup({ url, frameName: 'activity', features: 'popup', disposition: 'new-window' })
+  assert.equal(onScreen3.overrideBrowserWindowOptions.x, 4250)
+  assert.equal(onScreen3.overrideBrowserWindowOptions.y, 170)
+
+  const smallScreenWindow = tabFixture.windowAt('http://localhost:3004/clients/1')
+  smallScreenWindow.getBounds = () => ({ x: 20, y: 1100, width: 700, height: 500 })
+  assert.equal(tabFixture.policy.reassign(tabFixture.wc, smallScreenWindow), true)
+  const onSmall = tabFixture.wc.popup({ url, frameName: 'activity', features: 'popup', disposition: 'new-window' })
+  assert.equal(onSmall.overrideBrowserWindowOptions.x, 0)
+  assert.equal(onSmall.overrideBrowserWindowOptions.y, 1080)
+  assert.equal(onSmall.overrideBrowserWindowOptions.width, 800)
+  assert.equal(onSmall.overrideBrowserWindowOptions.height, 600)
 })

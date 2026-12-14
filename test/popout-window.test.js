@@ -52,13 +52,12 @@ function fakeContents(session, url = '') {
   return wc
 }
 
-function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false, failLayout = false } = {}) {
+function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false, failLayout = false, screen } = {}) {
   const clock = { now: 1000 }
   const timers = new Map()
   let timerId = 0
   const session = { setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }
   const external = []
-  const security = createWindowSecurity({ baseUrl: BASE, preloadPath: '/preload.js', openExternal: (url) => external.push(url) })
   const queue = []
   const flush = () => { while (queue.length) queue.shift()() }
   const app = { quitting: false, quitRequests: 0, stays: 0 }
@@ -100,6 +99,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     }
     destroy() { if (!this.destroyed) { this.destroyed = true; this.emit('closed') } }
   }
+  const security = createWindowSecurity({ baseUrl: BASE, preloadPath: '/preload.js', openExternal: (url) => external.push(url), BrowserWindow, screen })
   class WebContentsView {
     constructor({ webContents, webPreferences } = {}) {
       if (failFrame && webContents) throw new Error('no view')
@@ -723,4 +723,24 @@ test('the standalone unload guard can watch a page shown in a window', () => {
   assert.equal(window.restored, 1)
   assert.equal(window.shown, 1)
   assert.equal(stays, 1)
+})
+
+test('a framed pop-out and its plain fallback open centered on the opener display', () => {
+  const secondary = { workArea: { x: 3840, y: 0, width: 1920, height: 1040 } }
+  const screen = { getDisplayMatching: () => secondary }
+  const f = fixture({ screen })
+  f.openerWindow.getBounds = () => ({ x: 3900, y: 50, width: 1200, height: 800 })
+  const { host } = f.openPopout(`${BASE}/activity-window?id=1`)
+  assert.equal(host.options.x, 4250)
+  assert.equal(host.options.y, 170)
+  assert.equal(host.options.width, 1100)
+  assert.equal(host.options.height, 700)
+
+  const fallback = fixture({ failFrame: true, screen })
+  fallback.openerWindow.getBounds = () => ({ x: 3900, y: 50, width: 1200, height: 800 })
+  const plain = fallback.openPopout(`${BASE}/activity-window?id=2`)
+  assert.equal(plain.host.options.x, 4250)
+  assert.equal(plain.host.options.y, 170)
+  assert.equal(plain.host.options.width, 1100)
+  assert.equal(plain.host.options.height, 700)
 })

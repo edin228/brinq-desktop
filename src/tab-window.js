@@ -1,5 +1,6 @@
 const { HOME_ID, createTabList, tabKind, pageTitle, tabLabel, linkLabelText, shareableUrl, shortcutAction } = require('./tabs')
 const { confirmLeave } = require('./unload-guard')
+const { POPOUT_BOUNDS } = require('./window-security')
 
 // Owns one Brinq window: a local tab strip and one WebContentsView per Brinq
 // tab below it, all child views; the window's own page stays empty. In the main (primary) window Home
@@ -454,7 +455,11 @@ function createTabWindow({
     if (!alive()) {
       // The window closed between the open decision and creation: keep the
       // page in an ordinary window rather than dropping it.
-      const window = new BrowserWindow({ ...options, width: 1100, height: 700, autoHideMenuBar: true })
+      const window = new BrowserWindow({
+        ...options,
+        ...(security.popoutBounds?.(opener) ?? POPOUT_BOUNDS),
+        autoHideMenuBar: true,
+      })
       security.register(window.webContents, 'app', undefined, window)
       if (!options.webContents) window.loadURL(url, { httpReferrer: referrer }).catch(() => {})
       return window.webContents

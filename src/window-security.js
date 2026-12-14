@@ -3,6 +3,45 @@ const { openAsTab } = require('./tabs')
 // Native authority belongs to a registered page's current top document while
 // the window that owns it is alive. Tab pages share the main window as owner.
 const APP_ROLES = ['main', 'app']
+const POPOUT_BOUNDS = { width: 1100, height: 700 }
+const RECT_KEYS = ['x', 'y', 'width', 'height']
+
+function isFiniteRect(rect) {
+  return !!rect && RECT_KEYS.every((key) => Number.isFinite(rect[key]))
+}
+
+// Places a pop-out window centered on the display holding its opener window,
+// shrinking width/height if that display's workArea is smaller. Falls back to
+// the default size with no position when no live opener window or display is
+// available.
+function popoutWindowBounds(opener, screen, size = POPOUT_BOUNDS) {
+  const width = Number.isFinite(size?.width) && size.width > 0 ? Math.round(size.width) : POPOUT_BOUNDS.width
+  const height = Number.isFinite(size?.height) && size.height > 0 ? Math.round(size.height) : POPOUT_BOUNDS.height
+  if (!opener || opener.isDestroyed?.() || typeof opener.getBounds !== 'function' ||
+      typeof screen?.getDisplayMatching !== 'function') {
+    return { width, height }
+  }
+  let area
+  try {
+    const bounds = opener.getBounds()
+    if (!isFiniteRect(bounds)) return { width, height }
+    area = screen.getDisplayMatching(bounds)?.workArea
+  } catch {
+    return { width, height }
+  }
+  if (!isFiniteRect(area)) return { width, height }
+  const areaWidth = Math.floor(area.width)
+  const areaHeight = Math.floor(area.height)
+  if (areaWidth <= 0 || areaHeight <= 0) return { width, height }
+  const fitWidth = Math.min(width, areaWidth)
+  const fitHeight = Math.min(height, areaHeight)
+  return {
+    x: Math.round(area.x) + Math.floor((areaWidth - fitWidth) / 2),
+    y: Math.round(area.y) + Math.floor((areaHeight - fitHeight) / 2),
+    width: fitWidth,
+    height: fitHeight,
+  }
+}
 
 function parseUrl(value) {
   try { return new URL(value) } catch { return null }
@@ -19,7 +58,7 @@ function resolveBaseUrl({ isPackaged, env = process.env }) {
   return url.origin
 }
 
-function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
+function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindow, screen }) {
   const origin = new URL(baseUrl).origin
   const entries = new Map()
   // One 'closed' listener per owner, however many tab pages it holds.
@@ -54,6 +93,26 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
     // Blob previews can contain active content; they only display bytes.
     javascript: !target.startsWith('blob:'),
   })
+
+  function openerWindow(wc) {
+    if (!wc) return null
+    // Tab and framed pop-out pages live in WebContentsViews, which
+    // BrowserWindow.fromWebContents cannot see; registered entries already
+    // track their owning BrowserWindow (and reassign updates it on tab move).
+    const owner = entries.get(wc)?.owner
+    if (owner && !owner.isDestroyed?.() && typeof owner.getBounds === 'function') return owner
+    if (wc.isDestroyed?.()) return null
+    try {
+      const window = BrowserWindow?.fromWebContents?.(wc)
+      return window && !window.isDestroyed?.() ? window : null
+    } catch {
+      return null
+    }
+  }
+
+  function popoutBounds(wc) {
+    return popoutWindowBounds(openerWindow(wc), screen)
+  }
 
   function validateSender(event, roles = APP_ROLES) {
     try {
@@ -171,7 +230,7 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
           // As below: an email pop-out with a draft outlives its opener.
           outlivesOpener: true,
           overrideBrowserWindowOptions: {
-            width: 1100, height: 700, autoHideMenuBar: true,
+            ...popoutBounds(wc), autoHideMenuBar: true,
             webPreferences: appPreferences(true, target),
           },
           // Desktop's own frame and header around the page (popout-window.js).
@@ -188,7 +247,7 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
           // draft) stays open when the tab that opened it closes.
           outlivesOpener: privileged,
           overrideBrowserWindowOptions: {
-            width: 1100, height: 700, autoHideMenuBar: true,
+            ...popoutBounds(wc), autoHideMenuBar: true,
             webPreferences: appPreferences(privileged, target),
           },
         }
@@ -244,10 +303,10 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal }) {
   }
 
   return {
-    register, reassign, validateSender, validateViewerSender, captureSender, appContents, isAppUrl,
+    register, reassign, validateSender, validateViewerSender, captureSender, appContents, isAppUrl, popoutBounds,
     setTabHost(host) { tabHost = host },
     setPopoutHost(host) { popoutHost = host },
   }
 }
 
-module.exports = { createWindowSecurity, resolveBaseUrl, APP_ROLES }
+module.exports = { createWindowSecurity, resolveBaseUrl, popoutWindowBounds, POPOUT_BOUNDS, APP_ROLES }
