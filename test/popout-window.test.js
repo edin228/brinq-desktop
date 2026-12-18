@@ -10,6 +10,10 @@ const BASE = 'http://localhost:3004'
 const HEADER = 'file:///app/src/shell/popout.html'
 const HEADER_PRELOAD = '/app/src/popout-preload.js'
 
+// Electron's close event: later listeners see whether an earlier one kept
+// the window (defaultPrevented).
+const closeEvent = () => ({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true } })
+
 // Fake Electron objects record what the pop-out asks of them. Closing a page
 // runs its unload guard (`veto`) the way Electron does: the page emits
 // will-prevent-unload and is destroyed only if a listener lets it go.
@@ -52,7 +56,7 @@ function fakeContents(session, url = '') {
   return wc
 }
 
-function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false, failLayout = false, screen } = {}) {
+function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false, failLayout = false, screen, main = true } = {}) {
   const clock = { now: 1000 }
   const timers = new Map()
   let timerId = 0
@@ -80,22 +84,38 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
       this.destroyed = false
       this.titles = []
       this.overlays = []
+      this.parentWindow = options.parent ?? null
       windows.push(this)
     }
     isDestroyed() { return this.destroyed }
-    isMinimized() { return false }
+    isVisible() { return !this.hidden && !this.minimized }
+    getParentWindow() { return this.parentWindow }
+    setParentWindow(window) { (this.parentChanges ||= []).push(window); this.parentWindow = window }
+    setSkipTaskbar(skip) { (this.skipTaskbars ||= []).push(skip) }
+    showInactive() { this.inactiveShows = (this.inactiveShows || 0) + 1 }
+    isMinimized() { return !!this.minimized }
+    isMaximized() { return !!this.maximized }
+    isFullScreen() { return !!this.fullScreen }
     restore() {}
     show() { this.shown = (this.shown || 0) + 1 }
-    getContentSize() { return [this.options.width ?? 1100, this.options.height ?? 700] }
+    getContentSize() { return this.contentSize ? [...this.contentSize] : [this.options.width ?? 1100, this.options.height ?? 700] }
+    setContentSize(width, height) { (this.contentSizes ||= []).push([width, height]); this.contentSize = [width, height] }
+    getBounds() {
+      const [width, height] = this.getContentSize()
+      return { x: this.options.x ?? 0, y: this.options.y ?? 0, width, height }
+    }
+    // A pop-out never moves itself: these only record that it tried.
+    setBounds(bounds) { (this.moves ||= []).push(['setBounds', bounds]) }
+    setPosition(x, y) { (this.moves ||= []).push(['setPosition', x, y]) }
     setTitle(title) { this.titles.push(title) }
     setBackgroundColor(color) { this.background = color }
     setTitleBarOverlay(options) { this.overlays.push(options) }
     // Electron asks the window's listeners first; a prevented close stays open.
     close() {
       if (this.destroyed) return
-      let prevented = false
-      this.emit('close', { preventDefault() { prevented = true } })
-      if (!prevented) this.destroy()
+      const event = closeEvent()
+      this.emit('close', event)
+      if (!event.defaultPrevented) this.destroy()
     }
     destroy() { if (!this.destroyed) { this.destroyed = true; this.emit('closed') } }
   }
@@ -118,7 +138,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
   const answers = Array.isArray(choice) ? [...choice] : null
   const dialog = { showMessageBoxSync: (owner, options) => { dialogs.push([owner, options]); return answers ? answers.shift() : choice } }
   const popouts = createPopoutWindows({
-    electron: { BrowserWindow, WebContentsView },
+    electron: { BrowserWindow, WebContentsView, screen },
     icon: '/icon.ico', headerPreloadPath: HEADER_PRELOAD, headerUrl: HEADER, platform,
     theme: () => theme,
     guardUnload: guard
@@ -132,13 +152,17 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     setTimer: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId },
     clearTimer: (id) => timers.delete(id),
     now: () => clock.now,
+    parent: () => mainWindow,
   })
+  let mainWindow = null
   const runTimers = () => { const due = [...timers.values()]; timers.clear(); for (const { fn } of due) fn() }
   security.setPopoutHost(popouts)
   // The opening page: Home in the main window.
   const opener = fakeContents(session, `${BASE}/emails`)
   const openerWindow = new BrowserWindow({ webContents: opener })
   security.register(opener, 'main', undefined, openerWindow)
+  // The main Brinq window, which app pop-outs are children of (#4113).
+  if (main) mainWindow = openerWindow
   windows.length = 0
   const eventOf = (wc) => ({ sender: wc, senderFrame: wc.mainFrame })
 
@@ -151,7 +175,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     const [header, page] = host ? host.children.map((view) => view.webContents) : []
     return { result, contents, guest, host, header, page, headerView: host?.children[0], pageView: host?.children[1] }
   }
-  return { security, popouts, opener, openerWindow, app, flush, windows, views, dialogs, external, session, eventOf, openPopout, timers, runTimers, clock }
+  return { security, popouts, opener, openerWindow, setMain: (window) => { mainWindow = window }, app, flush, windows, views, dialogs, external, session, eventOf, openPopout, timers, runTimers, clock }
 }
 
 test('a pop-out has the main window frame: no native title bar, themed window buttons, the header above the page', () => {
@@ -749,4 +773,387 @@ test('a framed pop-out and its plain fallback open centered on the opener displa
   assert.equal(plain.host.options.y, 70)
   assert.equal(plain.host.options.width, 620)
   assert.equal(plain.host.options.height, 900)
+})
+
+// #4045: the activity page asks once, after its first load, to shrink to its
+// content (window.resizeBy). Measured on Electron 44.4.5: the rect is the host
+// window's (header strip included), so a 760 px host asking resizeBy(0, -300)
+// sends 464 (Linux adds a 4 px frame inset to each).
+function resizeRequest(contents, bounds) {
+  const event = { prevented: 0, preventDefault() { this.prevented++ } }
+  contents.emit('content-bounds-updated', event, bounds)
+  return event
+}
+
+const ONE_DISPLAY = { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }
+
+function activityPopout(options = {}) {
+  const f = fixture({ screen: { getDisplayMatching: () => ONE_DISPLAY, getAllDisplays: () => [ONE_DISPLAY] }, ...options })
+  f.openerWindow.getBounds = () => ({ x: 100, y: 100, width: 1200, height: 800 })
+  const opened = f.openPopout(`${BASE}/activity-window?activity=1`, { details: { features: 'popup,width=680,height=760,left=232,top=152' } })
+  return { f, ...opened }
+}
+
+test('a pop-out page asking to shrink sets the window content size to the request, lays the views out again and never moves', () => {
+  const { host, headerView, pageView, page } = activityPopout()
+  assert.deepEqual(host.getContentSize(), [680, 760])
+  const event = resizeRequest(page, { x: 196, y: 120, width: 688, height: 464 })
+  assert.equal(event.prevented, 1, 'Electron never applies a page request itself')
+  // Shrink only: the wider request keeps the width.
+  assert.deepEqual(host.contentSizes, [[680, 464]])
+  assert.deepEqual(headerView.bounds, { x: 0, y: 0, width: 680, height: STRIP_HEIGHT })
+  assert.deepEqual(pageView.bounds, { x: 0, y: STRIP_HEIGHT, width: 680, height: 464 - STRIP_HEIGHT })
+  assert.equal(host.moves, undefined)
+  assert.deepEqual({ x: host.getBounds().x, y: host.getBounds().y }, { x: 232, y: 152 })
+})
+
+test('a pop-out never grows for a page request and never goes below the minimum size', () => {
+  const { host, page } = activityPopout()
+  resizeRequest(page, { x: 0, y: 0, width: 900, height: 900 })
+  resizeRequest(page, { x: 0, y: 0, width: 680, height: 760 })
+  assert.equal(host.contentSizes, undefined)
+  resizeRequest(page, { x: 0, y: 0, width: 600, height: 700 })
+  assert.deepEqual(host.contentSizes, [[600, 700]])
+  resizeRequest(page, { x: 0, y: 0, width: 100, height: 100 })
+  assert.deepEqual(host.contentSizes.at(-1), [320, 240])
+  resizeRequest(page, { x: 0, y: 0, width: 100, height: 100 })
+  assert.equal(host.contentSizes.length, 2, 'the same size again does nothing')
+  for (const bounds of [null, {}, { width: 500 }, { width: NaN, height: 400 }, { width: 500, height: Infinity }]) {
+    assert.equal(resizeRequest(page, bounds).prevented, 1)
+  }
+  assert.equal(host.contentSizes.length, 2, 'a request without a finite size does nothing')
+  assert.equal(host.moves, undefined)
+})
+
+test('a pop-out page request is capped to the work area of the window display', () => {
+  const small = { workArea: { x: 0, y: 0, width: 1366, height: 500 } }
+  const { host, page } = activityPopout({ screen: { getDisplayMatching: () => small } })
+  // A window already taller than its work area (the display changed).
+  host.contentSize = [680, 760]
+  resizeRequest(page, { x: 0, y: 0, width: 688, height: 600 })
+  assert.deepEqual(host.contentSizes, [[680, 500]])
+})
+
+test('a work area too small for the minimum size never collapses or overflows a pop-out: the request is skipped', () => {
+  for (const workArea of [{ width: 1366, height: 0 }, { width: 1366, height: 200 }, { width: 500, height: 200 }, { width: 300, height: 900 }]) {
+    const tiny = { workArea: { x: 0, y: 0, ...workArea } }
+    const { host, page } = activityPopout({ screen: { getDisplayMatching: () => tiny } })
+    host.contentSize = [680, 760]
+    assert.equal(resizeRequest(page, { x: 0, y: 0, width: 600, height: 400 }).prevented, 1)
+    assert.equal(host.contentSizes, undefined, JSON.stringify(workArea))
+  }
+})
+
+test('a pop-out already below the minimum size ignores page requests', () => {
+  for (const size of [[300, 760], [680, 200]]) {
+    const { host, page } = activityPopout()
+    host.contentSize = size
+    resizeRequest(page, { x: 0, y: 0, width: 688, height: 400 })
+    assert.equal(host.contentSizes, undefined, String(size))
+  }
+})
+
+test('a maximized, full-screen, minimized or closed pop-out ignores page requests, and so does its header', () => {
+  for (const state of ['maximized', 'fullScreen', 'minimized']) {
+    const { host, page } = activityPopout()
+    host[state] = true
+    assert.equal(resizeRequest(page, { x: 0, y: 0, width: 680, height: 400 }).prevented, 1, state)
+    assert.equal(host.contentSizes, undefined, state)
+  }
+  const { host, header, page } = activityPopout()
+  resizeRequest(header, { x: 0, y: 0, width: 680, height: 400 })
+  assert.equal(host.contentSizes, undefined)
+  assert.equal(header.listenerCount('content-bounds-updated'), 0)
+  host.destroy()
+  resizeRequest(page, { x: 0, y: 0, width: 680, height: 400 })
+  assert.equal(host.contentSizes, undefined)
+})
+
+test('the plain fallback window keeps Electron own handling of page requests', () => {
+  const { f, host } = activityPopout({ failFrame: true })
+  assert.equal(host.options.titleBarStyle, undefined)
+  assert.equal(host.webContents.listenerCount('content-bounds-updated'), 0)
+  assert.equal(f.views.every((view) => view.webContents.listenerCount('content-bounds-updated') === 0), true)
+})
+
+// #4113: app pop-outs are children of the main Brinq window, so a click on the
+// main window never hides them behind it. Never modal.
+function plainPopout(f, url = `${BASE}/activity-window?activity=2`) {
+  const guest = fakeContents(f.session, url)
+  const result = f.opener.popup({ url, frameName: 'activity', disposition: 'new-window', features: 'popup,width=680,height=760' })
+  result.createWindow({ ...result.overrideBrowserWindowOptions, show: true, webContents: guest })
+  return { host: f.windows.at(-1), page: guest }
+}
+
+const UNSET_ABILITIES = ['movable', 'minimizable', 'closable', 'resizable', 'focusable', 'enabled']
+
+test('an app pop-out, framed or plain, is a non-modal child of the main window that moves, minimizes and closes on its own', () => {
+  for (const failFrame of [false, true]) {
+    const f = fixture({ failFrame })
+    const { host } = failFrame ? plainPopout(f) : f.openPopout()
+    assert.equal(host.options.titleBarStyle, failFrame ? undefined : 'hidden')
+    assert.equal(host.options.parent, f.openerWindow, `parent (failFrame ${failFrame})`)
+    assert.equal(host.options.modal, false, 'the main window keeps taking input')
+    for (const key of UNSET_ABILITIES) assert.equal(host.options[key], undefined, key)
+    // The main window itself is never disabled or touched.
+    assert.equal(f.openerWindow.parentChanges, undefined)
+  }
+})
+
+test('a pop-out opened from any Brinq window is a child of the main window, not of its opener window', () => {
+  for (const failFrame of [false, true]) {
+    const f = fixture({ failFrame })
+    const main = new f.openerWindow.constructor({})
+    f.setMain(main)
+    const { host } = failFrame ? plainPopout(f) : f.openPopout()
+    assert.equal(host.options.parent, main)
+    assert.notEqual(host.options.parent, f.openerWindow)
+  }
+})
+
+test('with no shown main window (none, closed, hidden to the tray, minimized, unreadable) a pop-out opens on its own, still non-modal', () => {
+  const states = {
+    none: () => null,
+    closed: (main) => { main.destroyed = true; return main },
+    hidden: (main) => { main.hidden = true; return main },
+    minimized: (main) => { main.minimized = true; return main },
+  }
+  for (const failFrame of [false, true]) {
+    for (const [name, apply] of Object.entries(states)) {
+      const f = fixture({ failFrame })
+      const main = new f.openerWindow.constructor({})
+      f.setMain(apply(main))
+      const { host } = failFrame ? plainPopout(f) : f.openPopout()
+      assert.equal('parent' in host.options, false, `${name} (failFrame ${failFrame})`)
+      assert.equal(host.options.modal, false)
+    }
+    const f = fixture({ failFrame })
+    const main = new f.openerWindow.constructor({})
+    main.isVisible = () => { throw new Error('gone') }
+    f.setMain(main)
+    const { host } = failFrame ? plainPopout(f) : f.openPopout()
+    assert.equal('parent' in host.options, false, 'unreadable')
+  }
+})
+
+test('on Windows a pop-out keeps its own taskbar button (skipTaskbar false); other platforms leave it alone', () => {
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    for (const failFrame of [false, true]) {
+      const f = fixture({ platform, failFrame })
+      const { host } = failFrame ? plainPopout(f) : f.openPopout()
+      if (platform === 'win32') assert.equal(host.options.skipTaskbar, false, `win32 (failFrame ${failFrame})`)
+      else assert.equal('skipTaskbar' in host.options, false, `${platform} (failFrame ${failFrame})`)
+    }
+  }
+})
+
+test('a child pop-out keeps #4095 placement and #4045 sizing', () => {
+  const { f, host, page } = activityPopout()
+  assert.equal(host.options.parent, f.openerWindow)
+  assert.deepEqual({ x: host.options.x, y: host.options.y }, { x: 232, y: 152 })
+  resizeRequest(page, { x: 196, y: 120, width: 688, height: 464 })
+  assert.deepEqual(host.contentSizes, [[680, 464]])
+  assert.equal(host.moves, undefined)
+})
+
+// The tab window keeps the main window (hides it to the tray) by preventing
+// its close; only a quit lets it close. Registered first, as in Desktop.
+function keepMainOpen(main) {
+  const state = { keep: true }
+  main.on('close', (event) => { if (state.keep) event.preventDefault() })
+  return state
+}
+
+test('a main window that closes for good lets every pop-out go first; one hidden to the tray keeps them', () => {
+  for (const failFrame of [false, true]) {
+    const f = fixture({ failFrame })
+    const main = f.openerWindow
+    const tab = keepMainOpen(main)
+    const first = failFrame ? plainPopout(f).host : f.openPopout().host
+    const second = failFrame ? plainPopout(f, `${BASE}/activity-window?activity=3`).host : f.openPopout(`${BASE}/activity-window?activity=3`).host
+    assert.equal(main.listenerCount('close'), 2, 'watched once')
+    main.close()
+    assert.equal(main.isDestroyed(), false)
+    assert.equal(first.parentChanges, undefined, 'hidden to the tray: still children')
+    tab.keep = false
+    const atClose = []
+    main.once('closed', () => atClose.push(first.getParentWindow(), second.getParentWindow()))
+    main.close()
+    // Electron closes a closing window's children at once, skipping their
+    // unsaved-work prompts: none is left a child by then.
+    assert.deepEqual(atClose, [null, null], `failFrame ${failFrame}`)
+    assert.equal(first.isDestroyed(), false)
+    assert.equal(second.isDestroyed(), false)
+  }
+})
+
+test('Stay after the main window began closing never gives the pop-out back to it; the next main window takes it once shown', () => {
+  for (const platform of ['win32', 'linux']) {
+    const f = fixture({ platform, choice: 1 })
+    const main = f.openerWindow
+    keepMainOpen(main).keep = false
+    const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+    page.veto = true
+    f.app.quitting = true
+    // Electron destroys a closing window a little later.
+    main.emit('close', closeEvent())
+    assert.deepEqual(host.parentChanges, [null])
+    host.close()
+    assert.equal(f.dialogs.length, 1)
+    assert.equal(host.isDestroyed(), false, 'Stay kept the draft')
+    f.flush()
+    host.emit('focus')
+    assert.deepEqual(host.parentChanges, [null], 'never back to a closing main window')
+    // The quit stopped; Desktop opens a new main window, shown once ready.
+    const next = new main.constructor({})
+    next.hidden = true
+    f.setMain(next)
+    f.popouts.adoptAll()
+    assert.deepEqual(host.parentChanges, [null])
+    next.hidden = false
+    next.emit('show')
+    assert.deepEqual(host.parentChanges, [null, next])
+    assert.deepEqual(host.skipTaskbars, platform === 'win32' ? [false] : undefined)
+  }
+})
+
+test('a pop-out opened while the main window was hidden or minimized becomes its child once it shows, restores or is focused, or the pop-out is', () => {
+  const cases = [
+    ['hidden', 'show', 'main'], ['minimized', 'restore', 'main'], ['minimized', 'focus', 'main'], ['minimized', 'focus', 'popout'],
+  ]
+  for (const failFrame of [false, true]) {
+    for (const [state, event, who] of cases) {
+      const f = fixture({ failFrame })
+      const main = f.openerWindow
+      main[state] = true
+      const { host } = failFrame ? plainPopout(f) : f.openPopout()
+      assert.equal('parent' in host.options, false)
+      host.emit('focus')
+      assert.equal(host.parentChanges, undefined, `not while ${state}`)
+      main[state] = false
+      ;(who === 'main' ? main : host).emit(event)
+      assert.deepEqual(host.parentChanges, [main], `${state} → ${who} ${event} (failFrame ${failFrame})`)
+      main.emit('focus')
+      assert.equal(host.parentChanges.length, 1, 'once')
+    }
+  }
+})
+
+test('a closed pop-out is never adopted again', () => {
+  const f = fixture()
+  const main = f.openerWindow
+  main.hidden = true
+  const { host } = f.openPopout()
+  host.close()
+  f.flush()
+  assert.equal(host.isDestroyed(), true)
+  main.hidden = false
+  main.emit('show')
+  assert.equal(host.parentChanges, undefined)
+})
+
+test('closing a pop-out outside a quit never takes it from the main window', () => {
+  const f = fixture({ choice: 1 })
+  keepMainOpen(f.openerWindow)
+  const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+  page.veto = true
+  host.close()
+  f.flush()
+  assert.equal(host.isDestroyed(), false)
+  assert.equal(host.parentChanges, undefined)
+  assert.equal(host.getParentWindow(), f.openerWindow)
+  // Nor does hiding the main window to the tray.
+  f.openerWindow.close()
+  assert.equal(host.parentChanges, undefined)
+})
+
+test('the main window counts as shown from its own show and hide events, not isVisible (macOS reads an on-screen window as not visible)', () => {
+  const f = fixture()
+  const main = f.openerWindow
+  main.hidden = true
+  // Desktop starts watching a new main window before it shows.
+  f.popouts.adoptAll()
+  main.hidden = false
+  main.emit('show')
+  // Electron 44.4.5 on macOS: false for a window fully on screen.
+  main.isVisible = () => false
+  const { host } = f.openPopout()
+  assert.equal(host.options.parent, main)
+  main.emit('hide')
+  const { host: second } = f.openPopout(`${BASE}/activity-window?activity=3`)
+  assert.equal('parent' in second.options, false, 'hidden to the tray')
+  main.emit('show')
+  assert.equal(second.getParentWindow(), main)
+})
+
+// macOS (Electron 44.4.5): closing a window in a quit drops its native parent
+// and children before the close can be prevented, while getParentWindow()
+// still reports the old parent; and a parent set on an on-screen window is
+// attached natively only once the window is shown again.
+test('on macOS adoption always sets the parent again and shows a shown pop-out inactive; other platforms trust the parent', () => {
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const f = fixture({ platform })
+    const main = f.openerWindow
+    const { host } = f.openPopout()
+    const { host: minimized } = f.openPopout(`${BASE}/activity-window?activity=3`)
+    minimized.minimized = true
+    main.emit('focus')
+    if (platform === 'darwin') {
+      assert.deepEqual(host.parentChanges, [main])
+      assert.equal(host.inactiveShows, 1)
+      assert.deepEqual(minimized.parentChanges, [main])
+      assert.equal(minimized.inactiveShows, undefined, 'a minimized pop-out is not shown')
+      minimized.minimized = false
+      minimized.emit('restore')
+      assert.equal(minimized.inactiveShows, 1, 'attached once restored')
+    } else {
+      assert.equal(host.parentChanges, undefined, platform)
+      assert.equal(host.inactiveShows, undefined)
+      minimized.minimized = false
+      minimized.emit('restore')
+      assert.equal(minimized.parentChanges, undefined)
+    }
+  }
+})
+
+test('Stay in a pop-out stops the quit and gives every pop-out back to the main window (macOS)', () => {
+  const f = fixture({ platform: 'darwin', choice: 1 })
+  const main = f.openerWindow
+  keepMainOpen(main)
+  const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+  const { host: other } = f.openPopout(`${BASE}/activity-window?activity=3`)
+  page.veto = true
+  f.app.quitting = true
+  host.close()
+  assert.equal(f.app.quitting, false)
+  f.flush()
+  assert.deepEqual(host.parentChanges, [main])
+  assert.deepEqual(other.parentChanges, [main])
+  assert.equal(other.inactiveShows, 1)
+})
+
+test('on macOS the main window shown again (from the tray) re-attaches and shows its pop-outs, which hiding it ordered out', () => {
+  const f = fixture({ platform: 'darwin' })
+  const main = f.openerWindow
+  const tab = keepMainOpen(main)
+  const { host } = f.openPopout()
+  main.close()
+  main.emit('hide')
+  assert.equal(tab.keep, true)
+  assert.equal(host.inactiveShows, undefined)
+  main.emit('show')
+  assert.deepEqual(host.parentChanges, [main])
+  assert.equal(host.inactiveShows, 1)
+})
+
+test('on macOS a pop-out opened while the main window was minimized is attached and shown once the main window is restored', () => {
+  const f = fixture({ platform: 'darwin' })
+  const main = f.openerWindow
+  main.minimized = true
+  const { host } = f.openPopout()
+  assert.equal('parent' in host.options, false)
+  main.minimized = false
+  main.emit('restore')
+  assert.deepEqual(host.parentChanges, [main])
+  assert.equal(host.inactiveShows, 1)
 })

@@ -1,5 +1,6 @@
 const { STRIP_HEIGHT, THEME_COLORS, UNLOAD_SETTLE_MS } = require('./tab-window')
 const { pageTitle } = require('./tabs')
+const { POPOUT_MIN_SIZE } = require('./window-security')
 
 // App pop-out windows (the activity window, email pop-outs, any Brinq page
 // opened with window.open that is not a tab) get the main window's frame:
@@ -19,7 +20,7 @@ const BOUND_KEYS = ['x', 'y', 'width', 'height']
 const SETTLE_MS = 250
 
 function createPopoutWindows({
-  electron: { BrowserWindow, WebContentsView },
+  electron: { BrowserWindow, WebContentsView, screen },
   icon, headerPreloadPath, headerUrl, platform = process.platform,
   // The theme a new pop-out starts with, until its page reports its own.
   theme: initialTheme = () => 'light',
@@ -30,9 +31,101 @@ function createPopoutWindows({
   setTimer = setTimeout, clearTimer = clearTimeout,
   // Monotonic: a wall-clock change must not stretch the wait after Stay.
   now = () => performance.now(),
+  // The main Brinq window, whose children app pop-outs are; null if none.
+  parent = () => null,
 }) {
   const windows = new Map()
   const byPage = new Map()
+  // Every app pop-out window open now, framed or plain.
+  const popoutWindows = new Set()
+  // Main windows already watched, and those closing for good (only a quit
+  // closes the main window; its close button hides it to the tray).
+  const watched = new WeakSet()
+  const closing = new WeakSet()
+  // Whether each watched main window is shown, from its own show and hide
+  // events: on macOS Electron 44.4.5's isVisible() is false for a window
+  // that is fully on screen (it reads NSWindowOcclusionStateVisible as
+  // occluded), so it is asked only once, when watching starts.
+  const shown = new WeakMap()
+
+  // An app pop-out is a child of the main Brinq window, so clicking the main
+  // window never hides it behind it (brinq-mono #4113). Never modal: the
+  // main window keeps taking input, and the pop-out moves, minimizes and
+  // closes on its own. Only a shown main window takes a pop-out: Windows
+  // hides the windows a minimized owner owns, and macOS the children of a
+  // hidden or minimized parent (Brinq's close button hides it to the tray).
+  function owner() {
+    try {
+      const window = parent()
+      if (!window || window.isDestroyed() || closing.has(window)) return null
+      watch(window)
+      return shown.get(window) && !window.isMinimized() ? window : null
+    } catch {
+      return null
+    }
+  }
+  // Windows gives an owned window no taskbar button of its own; Electron
+  // adds one back for skipTaskbar: false (ITaskbarList AddTab; not measured).
+  const taskbar = platform === 'win32' ? { skipTaskbar: false } : {}
+  const childOf = () => {
+    const window = owner()
+    return { ...(window ? { parent: window } : {}), modal: false, ...taskbar }
+  }
+
+  // A main window that closes for good takes its children with it, at once
+  // and without their unsaved-work prompts (Electron 44.4.5
+  // BrowserWindow::CloseImmediately). So every pop-out leaves it as soon as
+  // its close goes ahead, and it never takes a pop-out again. This listener
+  // comes after the tab window's own, which keeps the window (hides it to
+  // the tray) by preventing the close. When the main window shows again,
+  // pop-outs with no parent (opened while it was hidden or minimized, or
+  // left by a main window that closed) become its children.
+  function watch(main) {
+    if (watched.has(main)) return
+    // A minimized window was shown; minimizing is checked on its own.
+    shown.set(main, main.isVisible() || main.isMinimized())
+    watched.add(main)
+    main.on('show', () => shown.set(main, true))
+    main.on('hide', () => shown.set(main, false))
+    main.on('close', (event) => {
+      if (event?.defaultPrevented) return
+      closing.add(main)
+      for (const window of popoutWindows) {
+        try {
+          if (!window.isDestroyed() && window.getParentWindow()) window.setParentWindow(null)
+        } catch {}
+      }
+    })
+    for (const name of ['show', 'restore', 'focus']) main.on(name, adoptAll)
+  }
+  // On macOS the parent Electron reports can be stale: closing a window
+  // (each window in a quit) drops its native parent and children before the
+  // close can be prevented, and keeps the old parent in getParentWindow().
+  // Setting a parent also attaches it natively only for a window Electron
+  // 44.4.5 reads as visible, which an on-screen window is not (see shown),
+  // so a shown pop-out is shown again, inactive, to attach it.
+  function adopt(window) {
+    if (window.isDestroyed()) return
+    const main = owner()
+    if (!main) return
+    try {
+      if (platform !== 'darwin' && window.getParentWindow()) return
+      window.setParentWindow(main)
+      if (platform === 'win32') window.setSkipTaskbar(false)
+      if (platform === 'darwin' && !window.isMinimized()) window.showInactive()
+    } catch {}
+  }
+  // Also starts watching a new main window, so its show and hide are known.
+  function adoptAll() {
+    owner()
+    for (const window of popoutWindows) adopt(window)
+  }
+  function track(window) {
+    popoutWindows.add(window)
+    window.once('closed', () => popoutWindows.delete(window))
+    window.on('focus', () => adopt(window))
+    window.on('restore', () => adopt(window))
+  }
 
   // Only the bounds the opening page asked for (window.open features) reach
   // the frame; none of its other options do.
@@ -58,6 +151,7 @@ function createPopoutWindows({
       host = new BrowserWindow({
         width: 1100, height: 700,
         ...boundsOf(options),
+        ...childOf(),
         icon,
         title: 'Brinq',
         autoHideMenuBar: true,
@@ -154,7 +248,21 @@ function createPopoutWindows({
     // The page names its theme after each load (the app preload answers).
     page.on('did-finish-load', () => { if (!page.isDestroyed()) page.send('theme-request') })
 
-    guardUnload(page, host, () => { stayedAt = now() })
+    // A page asking to resize its window (window.resizeTo/resizeBy): the
+    // activity page shrinks once to a short activity (brinq-mono #4037).
+    // Electron applies nothing itself for a page in a view; Desktop takes
+    // the size only, shrinking, and never moves the window. The rect is the
+    // one Chromium builds from the window, header strip included (measured
+    // on Electron 44.4.5: a 760 px window asked resizeBy(0, -300) sends 464),
+    // so it is the window's new content size.
+    page.on('content-bounds-updated', (event, bounds) => {
+      event?.preventDefault?.()
+      fitToPage(bounds)
+    })
+
+    // Stay stops a quit, whose closes may have parted windows (macOS).
+    guardUnload(page, host, () => { stayedAt = now(); schedule(adoptAll) })
+    track(host)
 
     // Windows gives keyboard focus to the window's own page when it is
     // activated (Alt+Tab, the taskbar). That page is empty: give it back.
@@ -203,6 +311,38 @@ function createPopoutWindows({
       clearTimer(settle)
       settle = setTimer(() => { settle = null; layout() }, SETTLE_MS)
     }
+
+    // The display's work area, which caps a page request; null when unknown.
+    function workArea() {
+      try {
+        const area = screen?.getDisplayMatching?.(host.getBounds())?.workArea
+        return area && Number.isFinite(area.width) && Number.isFinite(area.height) ? area : null
+      } catch {
+        return null
+      }
+    }
+
+    function fitToPage(bounds) {
+      if (!alive() || page.isDestroyed() || host.isMaximized() || host.isFullScreen() || host.isMinimized()) return
+      if (!Number.isFinite(bounds?.width) || !Number.isFinite(bounds?.height)) return
+      const [width, height] = host.getContentSize()
+      // A window already below the minimum is left as it is.
+      if (width < POPOUT_MIN_SIZE.width || height < POPOUT_MIN_SIZE.height) return
+      const area = workArea()
+      // A work area that cannot hold the minimum size (a degenerate display
+      // reading) leaves no size that is both allowed and fits: skip.
+      if (area && (area.width < POPOUT_MIN_SIZE.width || area.height < POPOUT_MIN_SIZE.height)) return
+      // Never larger than now or the work area, never below the minimum.
+      const fit = (requested, current, minimum, limit) =>
+        Math.min(current, Math.floor(limit ?? Infinity), Math.max(minimum, Math.round(requested)))
+      const next = [
+        fit(bounds.width, width, POPOUT_MIN_SIZE.width, area?.width),
+        fit(bounds.height, height, POPOUT_MIN_SIZE.height, area?.height),
+      ]
+      if (next[0] === width && next[1] === height) return
+      host.setContentSize(next[0], next[1])
+      relayout()
+    }
     for (const name of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore']) {
       host.on(name, relayout)
     }
@@ -217,9 +357,10 @@ function createPopoutWindows({
   // The window an app pop-out had before: Electron's own, native frame.
   function openPlain({ options = {}, webPreferences }) {
     const window = new BrowserWindow({
-      ...options, width: 1100, height: 700, ...boundsOf(options), autoHideMenuBar: true,
+      ...options, width: 1100, height: 700, ...boundsOf(options), ...childOf(), autoHideMenuBar: true,
       webPreferences: { ...options.webPreferences, ...webPreferences },
     })
+    track(window)
     return { contents: window.webContents, window }
   }
 
@@ -240,6 +381,9 @@ function createPopoutWindows({
     reportTheme(contents, value) { byPage.get(contents)?.applyTheme(value) },
     themeOf: (window) => windows.get(window)?.theme() ?? null,
     count: () => windows.size,
+    // A new main window, before it shows (watched from now on, and open
+    // pop-outs become its children once it shows), or a quit that stopped.
+    adoptAll,
   }
 }
 

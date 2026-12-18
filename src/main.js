@@ -114,7 +114,7 @@ windowSecurity.setTabHost(tabWindows)
 // App pop-out windows (activity, email pop-outs) get the main window's
 // themed frame and a Desktop header; their page sits below it.
 const popouts = createPopoutWindows({
-  electron: { BrowserWindow, WebContentsView },
+  electron: { BrowserWindow, WebContentsView, screen },
   icon: WINDOW_ICON_PATH,
   headerPreloadPath: POPOUT_PRELOAD_PATH,
   headerUrl: POPOUT_HEADER_URL,
@@ -125,6 +125,8 @@ const popouts = createPopoutWindows({
   }),
   isQuitting: () => !!app.isQuitting,
   requestQuit: () => app.quit(),
+  // App pop-outs are children of the main window (brinq-mono #4113).
+  parent: () => mainWindow,
 })
 windowSecurity.setPopoutHost(popouts)
 // Brinq quits only from its main window: while another Brinq window has
@@ -205,7 +207,7 @@ const updateSchedule = createUpdateSchedule({ check: () => updates.check(), log:
 // A window whose page holds unsaved work asks before closing; Stay also
 // stops a quit or update restart. Tabs ask through the tab window.
 app.on('browser-window-created', (_event, window) => {
-  guardWindowUnload({ window, dialog, onStay: () => { updates.cancelQuit(); startupTabs.resume() } })
+  guardWindowUnload({ window, dialog, onStay: () => { updates.cancelQuit(); startupTabs.resume(); popouts.adoptAll() } })
 })
 
 // ---------------------------------------------------------------------------
@@ -956,6 +958,8 @@ function createWindow({ showOnReady = true, initialUrl = null } = {}) {
     onQuitStopped: () => {
       updates.cancelQuit()
       startupTabs.resume()
+      // A quit's closes can part pop-outs from the main window (macOS).
+      popouts.adoptAll()
       // Quitting closed the recovery window; bring it back if Home still
       // cannot load, rather than showing Home's error page.
       if (homeUnavailable) showRecovery()
@@ -965,6 +969,10 @@ function createWindow({ showOnReady = true, initialUrl = null } = {}) {
   tabWindow = tabWindows.addPrimary({ bounds, theme: config.getTheme() })
   const window = tabWindow.window
   mainWindow = window
+  // Watched from before it shows; pop-outs left without a parent (a quit
+  // closed the last main window) become its children once it shows
+  // (brinq-mono #4113).
+  popouts.adoptAll()
 
   tabWindow.onceReady(() => {
     if (showOnReady && !recoveryWindow && !window.isDestroyed()) window.show()
