@@ -83,10 +83,20 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
       windows.push(this)
     }
     isDestroyed() { return this.destroyed }
-    isMinimized() { return false }
+    isMinimized() { return !!this.minimized }
+    isMaximized() { return !!this.maximized }
+    isFullScreen() { return !!this.fullScreen }
     restore() {}
     show() { this.shown = (this.shown || 0) + 1 }
-    getContentSize() { return [this.options.width ?? 1100, this.options.height ?? 700] }
+    getContentSize() { return this.contentSize ? [...this.contentSize] : [this.options.width ?? 1100, this.options.height ?? 700] }
+    setContentSize(width, height) { (this.contentSizes ||= []).push([width, height]); this.contentSize = [width, height] }
+    getBounds() {
+      const [width, height] = this.getContentSize()
+      return { x: this.options.x ?? 0, y: this.options.y ?? 0, width, height }
+    }
+    // A pop-out never moves itself: these only record that it tried.
+    setBounds(bounds) { (this.moves ||= []).push(['setBounds', bounds]) }
+    setPosition(x, y) { (this.moves ||= []).push(['setPosition', x, y]) }
     setTitle(title) { this.titles.push(title) }
     setBackgroundColor(color) { this.background = color }
     setTitleBarOverlay(options) { this.overlays.push(options) }
@@ -118,7 +128,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
   const answers = Array.isArray(choice) ? [...choice] : null
   const dialog = { showMessageBoxSync: (owner, options) => { dialogs.push([owner, options]); return answers ? answers.shift() : choice } }
   const popouts = createPopoutWindows({
-    electron: { BrowserWindow, WebContentsView },
+    electron: { BrowserWindow, WebContentsView, screen },
     icon: '/icon.ico', headerPreloadPath: HEADER_PRELOAD, headerUrl: HEADER, platform,
     theme: () => theme,
     guardUnload: guard
@@ -749,4 +759,86 @@ test('a framed pop-out and its plain fallback open centered on the opener displa
   assert.equal(plain.host.options.y, 70)
   assert.equal(plain.host.options.width, 620)
   assert.equal(plain.host.options.height, 900)
+})
+
+// #4045: the activity page asks once, after its first load, to shrink to its
+// content (window.resizeBy). Measured on Electron 44.4.5: the rect is the host
+// window's (header strip included), so a 760 px host asking resizeBy(0, -300)
+// sends 464 (Linux adds a 4 px frame inset to each).
+function resizeRequest(contents, bounds) {
+  const event = { prevented: 0, preventDefault() { this.prevented++ } }
+  contents.emit('content-bounds-updated', event, bounds)
+  return event
+}
+
+const ONE_DISPLAY = { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }
+
+function activityPopout(options = {}) {
+  const f = fixture({ screen: { getDisplayMatching: () => ONE_DISPLAY, getAllDisplays: () => [ONE_DISPLAY] }, ...options })
+  f.openerWindow.getBounds = () => ({ x: 100, y: 100, width: 1200, height: 800 })
+  const opened = f.openPopout(`${BASE}/activity-window?activity=1`, { details: { features: 'popup,width=680,height=760,left=232,top=152' } })
+  return { f, ...opened }
+}
+
+test('a pop-out page asking to shrink sets the window content size to the request, lays the views out again and never moves', () => {
+  const { host, headerView, pageView, page } = activityPopout()
+  assert.deepEqual(host.getContentSize(), [680, 760])
+  const event = resizeRequest(page, { x: 196, y: 120, width: 688, height: 464 })
+  assert.equal(event.prevented, 1, 'Electron never applies a page request itself')
+  // Shrink only: the wider request keeps the width.
+  assert.deepEqual(host.contentSizes, [[680, 464]])
+  assert.deepEqual(headerView.bounds, { x: 0, y: 0, width: 680, height: STRIP_HEIGHT })
+  assert.deepEqual(pageView.bounds, { x: 0, y: STRIP_HEIGHT, width: 680, height: 464 - STRIP_HEIGHT })
+  assert.equal(host.moves, undefined)
+  assert.deepEqual({ x: host.getBounds().x, y: host.getBounds().y }, { x: 232, y: 152 })
+})
+
+test('a pop-out never grows for a page request and never goes below the minimum size', () => {
+  const { host, page } = activityPopout()
+  resizeRequest(page, { x: 0, y: 0, width: 900, height: 900 })
+  resizeRequest(page, { x: 0, y: 0, width: 680, height: 760 })
+  assert.equal(host.contentSizes, undefined)
+  resizeRequest(page, { x: 0, y: 0, width: 600, height: 700 })
+  assert.deepEqual(host.contentSizes, [[600, 700]])
+  resizeRequest(page, { x: 0, y: 0, width: 100, height: 100 })
+  assert.deepEqual(host.contentSizes.at(-1), [320, 240])
+  resizeRequest(page, { x: 0, y: 0, width: 100, height: 100 })
+  assert.equal(host.contentSizes.length, 2, 'the same size again does nothing')
+  for (const bounds of [null, {}, { width: 500 }, { width: NaN, height: 400 }, { width: 500, height: Infinity }]) {
+    assert.equal(resizeRequest(page, bounds).prevented, 1)
+  }
+  assert.equal(host.contentSizes.length, 2, 'a request without a finite size does nothing')
+  assert.equal(host.moves, undefined)
+})
+
+test('a pop-out page request is capped to the work area of the window display', () => {
+  const small = { workArea: { x: 0, y: 0, width: 1366, height: 500 } }
+  const { host, page } = activityPopout({ screen: { getDisplayMatching: () => small } })
+  // A window already taller than its work area (the display changed).
+  host.contentSize = [680, 760]
+  resizeRequest(page, { x: 0, y: 0, width: 688, height: 600 })
+  assert.deepEqual(host.contentSizes, [[680, 500]])
+})
+
+test('a maximized, full-screen, minimized or closed pop-out ignores page requests, and so does its header', () => {
+  for (const state of ['maximized', 'fullScreen', 'minimized']) {
+    const { host, page } = activityPopout()
+    host[state] = true
+    assert.equal(resizeRequest(page, { x: 0, y: 0, width: 680, height: 400 }).prevented, 1, state)
+    assert.equal(host.contentSizes, undefined, state)
+  }
+  const { host, header, page } = activityPopout()
+  resizeRequest(header, { x: 0, y: 0, width: 680, height: 400 })
+  assert.equal(host.contentSizes, undefined)
+  assert.equal(header.listenerCount('content-bounds-updated'), 0)
+  host.destroy()
+  resizeRequest(page, { x: 0, y: 0, width: 680, height: 400 })
+  assert.equal(host.contentSizes, undefined)
+})
+
+test('the plain fallback window keeps Electron own handling of page requests', () => {
+  const { f, host } = activityPopout({ failFrame: true })
+  assert.equal(host.options.titleBarStyle, undefined)
+  assert.equal(host.webContents.listenerCount('content-bounds-updated'), 0)
+  assert.equal(f.views.every((view) => view.webContents.listenerCount('content-bounds-updated') === 0), true)
 })

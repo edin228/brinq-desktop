@@ -114,7 +114,7 @@ windowSecurity.setTabHost(tabWindows)
 // App pop-out windows (activity, email pop-outs) get the main window's
 // themed frame and a Desktop header; their page sits below it.
 const popouts = createPopoutWindows({
-  electron: { BrowserWindow, WebContentsView },
+  electron: { BrowserWindow, WebContentsView, screen },
   icon: WINDOW_ICON_PATH,
   headerPreloadPath: POPOUT_PRELOAD_PATH,
   headerUrl: POPOUT_HEADER_URL,

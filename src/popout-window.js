@@ -1,5 +1,6 @@
 const { STRIP_HEIGHT, THEME_COLORS, UNLOAD_SETTLE_MS } = require('./tab-window')
 const { pageTitle } = require('./tabs')
+const { POPOUT_MIN_SIZE } = require('./window-security')
 
 // App pop-out windows (the activity window, email pop-outs, any Brinq page
 // opened with window.open that is not a tab) get the main window's frame:
@@ -19,7 +20,7 @@ const BOUND_KEYS = ['x', 'y', 'width', 'height']
 const SETTLE_MS = 250
 
 function createPopoutWindows({
-  electron: { BrowserWindow, WebContentsView },
+  electron: { BrowserWindow, WebContentsView, screen },
   icon, headerPreloadPath, headerUrl, platform = process.platform,
   // The theme a new pop-out starts with, until its page reports its own.
   theme: initialTheme = () => 'light',
@@ -154,6 +155,18 @@ function createPopoutWindows({
     // The page names its theme after each load (the app preload answers).
     page.on('did-finish-load', () => { if (!page.isDestroyed()) page.send('theme-request') })
 
+    // A page asking to resize its window (window.resizeTo/resizeBy): the
+    // activity page shrinks once to a short activity (brinq-mono #4037).
+    // Electron applies nothing itself for a page in a view; Desktop takes
+    // the size only, shrinking, and never moves the window. The rect is the
+    // one Chromium builds from the window, header strip included (measured
+    // on Electron 44.4.5: a 760 px window asked resizeBy(0, -300) sends 464),
+    // so it is the window's new content size.
+    page.on('content-bounds-updated', (event, bounds) => {
+      event?.preventDefault?.()
+      fitToPage(bounds)
+    })
+
     guardUnload(page, host, () => { stayedAt = now() })
 
     // Windows gives keyboard focus to the window's own page when it is
@@ -202,6 +215,32 @@ function createPopoutWindows({
       layout()
       clearTimer(settle)
       settle = setTimer(() => { settle = null; layout() }, SETTLE_MS)
+    }
+
+    function workArea() {
+      try {
+        const area = screen?.getDisplayMatching?.(host.getBounds())?.workArea
+        return area && Number.isFinite(area.width) && Number.isFinite(area.height) ? area : null
+      } catch {
+        return null
+      }
+    }
+
+    function fitToPage(bounds) {
+      if (!alive() || page.isDestroyed() || host.isMaximized() || host.isFullScreen() || host.isMinimized()) return
+      if (!Number.isFinite(bounds?.width) || !Number.isFinite(bounds?.height)) return
+      const [width, height] = host.getContentSize()
+      const area = workArea()
+      // Never larger than now or the work area, never below the minimum.
+      const fit = (requested, current, minimum, limit) =>
+        Math.min(current, Math.floor(limit ?? Infinity), Math.max(minimum, Math.round(requested)))
+      const next = [
+        fit(bounds.width, width, POPOUT_MIN_SIZE.width, area?.width),
+        fit(bounds.height, height, POPOUT_MIN_SIZE.height, area?.height),
+      ]
+      if (next[0] === width && next[1] === height) return
+      host.setContentSize(next[0], next[1])
+      relayout()
     }
     for (const name of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore']) {
       host.on(name, relayout)
