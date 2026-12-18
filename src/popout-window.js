@@ -217,13 +217,11 @@ function createPopoutWindows({
       settle = setTimer(() => { settle = null; layout() }, SETTLE_MS)
     }
 
-    // The display's work area caps a page request, unless it cannot even
-    // hold the minimum size (a degenerate display reading): then no cap.
+    // The display's work area, which caps a page request; null when unknown.
     function workArea() {
       try {
         const area = screen?.getDisplayMatching?.(host.getBounds())?.workArea
-        return area && Number.isFinite(area.width) && Number.isFinite(area.height) &&
-          area.width >= POPOUT_MIN_SIZE.width && area.height >= POPOUT_MIN_SIZE.height ? area : null
+        return area && Number.isFinite(area.width) && Number.isFinite(area.height) ? area : null
       } catch {
         return null
       }
@@ -236,6 +234,9 @@ function createPopoutWindows({
       // A window already below the minimum is left as it is.
       if (width < POPOUT_MIN_SIZE.width || height < POPOUT_MIN_SIZE.height) return
       const area = workArea()
+      // A work area that cannot hold the minimum size (a degenerate display
+      // reading) leaves no size that is both allowed and fits: skip.
+      if (area && (area.width < POPOUT_MIN_SIZE.width || area.height < POPOUT_MIN_SIZE.height)) return
       // Never larger than now or the work area, never below the minimum.
       const fit = (requested, current, minimum, limit) =>
         Math.min(current, Math.floor(limit ?? Infinity), Math.max(minimum, Math.round(requested)))

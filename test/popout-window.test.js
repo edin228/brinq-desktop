@@ -820,16 +820,13 @@ test('a pop-out page request is capped to the work area of the window display', 
   assert.deepEqual(host.contentSizes, [[680, 500]])
 })
 
-test('a work area too small for the minimum size never collapses a pop-out', () => {
-  for (const height of [0, 200]) {
-    const tiny = { workArea: { x: 0, y: 0, width: 1366, height } }
+test('a work area too small for the minimum size never collapses or overflows a pop-out: the request is skipped', () => {
+  for (const workArea of [{ width: 1366, height: 0 }, { width: 1366, height: 200 }, { width: 500, height: 200 }, { width: 300, height: 900 }]) {
+    const tiny = { workArea: { x: 0, y: 0, ...workArea } }
     const { host, page } = activityPopout({ screen: { getDisplayMatching: () => tiny } })
     host.contentSize = [680, 760]
-    resizeRequest(page, { x: 0, y: 0, width: 688, height: 400 })
-    // The unusable cap is ignored; the request still shrinks, never below the minimum.
-    assert.deepEqual(host.contentSizes, [[680, 400]], String(height))
-    resizeRequest(page, { x: 0, y: 0, width: 688, height: 100 })
-    assert.deepEqual(host.contentSizes.at(-1), [680, 240], String(height))
+    assert.equal(resizeRequest(page, { x: 0, y: 0, width: 600, height: 400 }).prevented, 1)
+    assert.equal(host.contentSizes, undefined, JSON.stringify(workArea))
   }
 })
 
