@@ -92,6 +92,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     getParentWindow() { return this.parentWindow }
     setParentWindow(window) { (this.parentChanges ||= []).push(window); this.parentWindow = window }
     setSkipTaskbar(skip) { (this.skipTaskbars ||= []).push(skip) }
+    showInactive() { this.inactiveShows = (this.inactiveShows || 0) + 1 }
     isMinimized() { return !!this.minimized }
     isMaximized() { return !!this.maximized }
     isFullScreen() { return !!this.fullScreen }
@@ -1083,4 +1084,76 @@ test('the main window counts as shown from its own show and hide events, not isV
   assert.equal('parent' in second.options, false, 'hidden to the tray')
   main.emit('show')
   assert.equal(second.getParentWindow(), main)
+})
+
+// macOS (Electron 44.4.5): closing a window in a quit drops its native parent
+// and children before the close can be prevented, while getParentWindow()
+// still reports the old parent; and a parent set on an on-screen window is
+// attached natively only once the window is shown again.
+test('on macOS adoption always sets the parent again and shows a shown pop-out inactive; other platforms trust the parent', () => {
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const f = fixture({ platform })
+    const main = f.openerWindow
+    const { host } = f.openPopout()
+    const { host: minimized } = f.openPopout(`${BASE}/activity-window?activity=3`)
+    minimized.minimized = true
+    main.emit('focus')
+    if (platform === 'darwin') {
+      assert.deepEqual(host.parentChanges, [main])
+      assert.equal(host.inactiveShows, 1)
+      assert.deepEqual(minimized.parentChanges, [main])
+      assert.equal(minimized.inactiveShows, undefined, 'a minimized pop-out is not shown')
+      minimized.minimized = false
+      minimized.emit('restore')
+      assert.equal(minimized.inactiveShows, 1, 'attached once restored')
+    } else {
+      assert.equal(host.parentChanges, undefined, platform)
+      assert.equal(host.inactiveShows, undefined)
+      minimized.minimized = false
+      minimized.emit('restore')
+      assert.equal(minimized.parentChanges, undefined)
+    }
+  }
+})
+
+test('Stay in a pop-out stops the quit and gives every pop-out back to the main window (macOS)', () => {
+  const f = fixture({ platform: 'darwin', choice: 1 })
+  const main = f.openerWindow
+  keepMainOpen(main)
+  const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+  const { host: other } = f.openPopout(`${BASE}/activity-window?activity=3`)
+  page.veto = true
+  f.app.quitting = true
+  host.close()
+  assert.equal(f.app.quitting, false)
+  f.flush()
+  assert.deepEqual(host.parentChanges, [main])
+  assert.deepEqual(other.parentChanges, [main])
+  assert.equal(other.inactiveShows, 1)
+})
+
+test('on macOS the main window shown again (from the tray) re-attaches and shows its pop-outs, which hiding it ordered out', () => {
+  const f = fixture({ platform: 'darwin' })
+  const main = f.openerWindow
+  const tab = keepMainOpen(main)
+  const { host } = f.openPopout()
+  main.close()
+  main.emit('hide')
+  assert.equal(tab.keep, true)
+  assert.equal(host.inactiveShows, undefined)
+  main.emit('show')
+  assert.deepEqual(host.parentChanges, [main])
+  assert.equal(host.inactiveShows, 1)
+})
+
+test('on macOS a pop-out opened while the main window was minimized is attached and shown once the main window is restored', () => {
+  const f = fixture({ platform: 'darwin' })
+  const main = f.openerWindow
+  main.minimized = true
+  const { host } = f.openPopout()
+  assert.equal('parent' in host.options, false)
+  main.minimized = false
+  main.emit('restore')
+  assert.deepEqual(host.parentChanges, [main])
+  assert.equal(host.inactiveShows, 1)
 })

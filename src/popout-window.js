@@ -98,14 +98,21 @@ function createPopoutWindows({
     })
     for (const name of ['show', 'restore', 'focus']) main.on(name, adoptAll)
   }
+  // On macOS the parent Electron reports can be stale: closing a window
+  // (each window in a quit) drops its native parent and children before the
+  // close can be prevented, and keeps the old parent in getParentWindow().
+  // Setting a parent also attaches it natively only for a window Electron
+  // 44.4.5 reads as visible, which an on-screen window is not (see shown),
+  // so a shown pop-out is shown again, inactive, to attach it.
   function adopt(window) {
     if (window.isDestroyed()) return
     const main = owner()
     if (!main) return
     try {
-      if (window.getParentWindow()) return
+      if (platform !== 'darwin' && window.getParentWindow()) return
       window.setParentWindow(main)
       if (platform === 'win32') window.setSkipTaskbar(false)
+      if (platform === 'darwin' && !window.isMinimized()) window.showInactive()
     } catch {}
   }
   // Also starts watching a new main window, so its show and hide are known.
@@ -117,6 +124,7 @@ function createPopoutWindows({
     popoutWindows.add(window)
     window.once('closed', () => popoutWindows.delete(window))
     window.on('focus', () => adopt(window))
+    window.on('restore', () => adopt(window))
   }
 
   // Only the bounds the opening page asked for (window.open features) reach
@@ -252,7 +260,8 @@ function createPopoutWindows({
       fitToPage(bounds)
     })
 
-    guardUnload(page, host, () => { stayedAt = now(); schedule(() => adopt(host)) })
+    // Stay stops a quit, whose closes may have parted windows (macOS).
+    guardUnload(page, host, () => { stayedAt = now(); schedule(adoptAll) })
     track(host)
 
     // Windows gives keyboard focus to the window's own page when it is
@@ -372,8 +381,8 @@ function createPopoutWindows({
     reportTheme(contents, value) { byPage.get(contents)?.applyTheme(value) },
     themeOf: (window) => windows.get(window)?.theme() ?? null,
     count: () => windows.size,
-    // A new main window, before it shows: watched from now on, and open
-    // pop-outs become its children once it shows.
+    // A new main window, before it shows (watched from now on, and open
+    // pop-outs become its children once it shows), or a quit that stopped.
     adoptAll,
   }
 }
