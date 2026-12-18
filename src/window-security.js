@@ -169,6 +169,16 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
     return popoutWindowBounds(openerWindow(wc), screen, request)
   }
 
+  // A window opened with features: Electron also reads left/top and
+  // innerWidth/innerHeight from them itself, leniently ('9000px'), and
+  // applies what the override leaves out (guest-window-manager.ts merges
+  // with a spread). Desktop's placement is the only one, so those keys are
+  // always set, and cleared when Desktop has no placement.
+  function featuresBounds(wc, features) {
+    const bounds = popoutBounds(wc, parsePopoutFeatures(features))
+    return features ? { x: undefined, y: undefined, innerWidth: undefined, innerHeight: undefined, ...bounds } : bounds
+  }
+
   function validateSender(event, roles = APP_ROLES) {
     try {
       const wc = event.sender
@@ -279,14 +289,13 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
       // page loaded here would not (Sec-Fetch-Site: none, measured on
       // Electron 44.4.5).
       const nativeOpen = !details.frameName && !details.features
-      const popoutRequest = parsePopoutFeatures(details.features)
       if (privileged && popoutHost && !details.postBody && !nativeOpen) {
         return {
           action: 'allow',
           // As below: an email pop-out with a draft outlives its opener.
           outlivesOpener: true,
           overrideBrowserWindowOptions: {
-            ...popoutBounds(wc, popoutRequest), autoHideMenuBar: true,
+            ...featuresBounds(wc, details.features), autoHideMenuBar: true,
             webPreferences: appPreferences(true, target),
           },
           // Desktop's own frame and header around the page (popout-window.js).
@@ -303,7 +312,7 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
           // draft) stays open when the tab that opened it closes.
           outlivesOpener: privileged,
           overrideBrowserWindowOptions: {
-            ...popoutBounds(wc, popoutRequest), autoHideMenuBar: true,
+            ...featuresBounds(wc, details.features), autoHideMenuBar: true,
             webPreferences: appPreferences(privileged, target),
           },
         }

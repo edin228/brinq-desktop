@@ -833,6 +833,15 @@ test('a work area too small for the minimum size never collapses a pop-out', () 
   }
 })
 
+test('a pop-out already below the minimum size ignores page requests', () => {
+  for (const size of [[300, 760], [680, 200]]) {
+    const { host, page } = activityPopout()
+    host.contentSize = size
+    resizeRequest(page, { x: 0, y: 0, width: 688, height: 400 })
+    assert.equal(host.contentSizes, undefined, String(size))
+  }
+})
+
 test('a maximized, full-screen, minimized or closed pop-out ignores page requests, and so does its header', () => {
   for (const state of ['maximized', 'fullScreen', 'minimized']) {
     const { host, page } = activityPopout()

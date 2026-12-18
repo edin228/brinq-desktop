@@ -423,8 +423,9 @@ test('setWindowOpenHandler places framed and plain pop-outs on the opener displa
   const noOpener = f.wc.popup({ url, frameName: 'brinq-activity-3', features: 'popup,width=840,height=860', disposition: 'new-window' })
   assert.equal(noOpener.overrideBrowserWindowOptions.width, 840)
   assert.equal(noOpener.overrideBrowserWindowOptions.height, 860)
-  assert.equal('x' in noOpener.overrideBrowserWindowOptions, false)
-  assert.equal('y' in noOpener.overrideBrowserWindowOptions, false)
+  // Cleared, not left out: Electron would otherwise apply its own left/top.
+  assert.equal('x' in noOpener.overrideBrowserWindowOptions && noOpener.overrideBrowserWindowOptions.x, undefined)
+  assert.equal('y' in noOpener.overrideBrowserWindowOptions && noOpener.overrideBrowserWindowOptions.y, undefined)
 
   // 2. WebContentsView tab (BrowserWindow.fromWebContents returns null): uses
   //    registered owner window, and follows reassign to another display.
@@ -662,5 +663,27 @@ test('setWindowOpenHandler carries the cascade position into framed and plain po
     assert.equal(leaked.y, 0)
     assert.equal(leaked.width, 680)
     assert.equal(leaked.height, 728)
+  }
+})
+
+test('setWindowOpenHandler never leaves Electron a position or native size of its own, whatever the features say', () => {
+  const url = 'http://localhost:3004/activity-window?activity=1'
+  const broken = { getAllDisplays: () => { throw new Error('x') }, getDisplayMatching: () => { throw new Error('x') }, getDisplayNearestPoint: () => { throw new Error('x') } }
+  const opener = { getBounds: () => ({ x: 100, y: 100, width: 1200, height: 800 }), isDestroyed: () => false }
+  for (const withHost of [false, true]) {
+    for (const screen of [broken, stubScreen(CASCADE_DISPLAYS)]) {
+      const f = fixture('main', 'http://localhost:3004/emails', { BrowserWindow: { fromWebContents: () => opener }, screen })
+      if (withHost) {
+        f.policy.setPopoutHost({ open: () => ({ contents: f.windowAt(url).webContents, window: f.windowAt(url) }), openPlain: () => {} })
+      }
+      let n = 0
+      for (const features of ['popup,width=680,height=760,left=9000px,top=152', 'popup,width=680,innerWidth=1000,innerHeight=900,left=1240,top=100', 'popup']) {
+        const override = f.wc.popup({ url, frameName: `brinq-activity-${++n}`, features, disposition: 'new-window' }).overrideBrowserWindowOptions
+        for (const key of ['x', 'y', 'innerWidth', 'innerHeight']) {
+          assert.ok(key in override, `${key} for ${features}`)
+          if (key.startsWith('inner') || screen === broken) assert.equal(override[key], undefined, `${key} for ${features}`)
+        }
+      }
+    }
   }
 })

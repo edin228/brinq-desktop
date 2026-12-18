@@ -233,6 +233,8 @@ function createPopoutWindows({
       if (!alive() || page.isDestroyed() || host.isMaximized() || host.isFullScreen() || host.isMinimized()) return
       if (!Number.isFinite(bounds?.width) || !Number.isFinite(bounds?.height)) return
       const [width, height] = host.getContentSize()
+      // A window already below the minimum is left as it is.
+      if (width < POPOUT_MIN_SIZE.width || height < POPOUT_MIN_SIZE.height) return
       const area = workArea()
       // Never larger than now or the work area, never below the minimum.
       const fit = (requested, current, minimum, limit) =>
