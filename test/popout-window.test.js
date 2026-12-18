@@ -10,6 +10,10 @@ const BASE = 'http://localhost:3004'
 const HEADER = 'file:///app/src/shell/popout.html'
 const HEADER_PRELOAD = '/app/src/popout-preload.js'
 
+// Electron's close event: later listeners see whether an earlier one kept
+// the window (defaultPrevented).
+const closeEvent = () => ({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true } })
+
 // Fake Electron objects record what the pop-out asks of them. Closing a page
 // runs its unload guard (`veto`) the way Electron does: the page emits
 // will-prevent-unload and is destroyed only if a listener lets it go.
@@ -108,9 +112,9 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     // Electron asks the window's listeners first; a prevented close stays open.
     close() {
       if (this.destroyed) return
-      let prevented = false
-      this.emit('close', { preventDefault() { prevented = true } })
-      if (!prevented) this.destroy()
+      const event = closeEvent()
+      this.emit('close', event)
+      if (!event.defaultPrevented) this.destroy()
     }
     destroy() { if (!this.destroyed) { this.destroyed = true; this.emit('closed') } }
   }
@@ -951,41 +955,105 @@ test('a child pop-out keeps #4095 placement and #4045 sizing', () => {
   assert.equal(host.moves, undefined)
 })
 
-test('a quit takes a pop-out from the main window before that window can close; Stay gives it back', () => {
+// The tab window keeps the main window (hides it to the tray) by preventing
+// its close; only a quit lets it close. Registered first, as in Desktop.
+function keepMainOpen(main) {
+  const state = { keep: true }
+  main.on('close', (event) => { if (state.keep) event.preventDefault() })
+  return state
+}
+
+test('a main window that closes for good lets every pop-out go first; one hidden to the tray keeps them', () => {
+  for (const failFrame of [false, true]) {
+    const f = fixture({ failFrame })
+    const main = f.openerWindow
+    const tab = keepMainOpen(main)
+    const first = failFrame ? plainPopout(f).host : f.openPopout().host
+    const second = failFrame ? plainPopout(f, `${BASE}/activity-window?activity=3`).host : f.openPopout(`${BASE}/activity-window?activity=3`).host
+    assert.equal(main.listenerCount('close'), 2, 'watched once')
+    main.close()
+    assert.equal(main.isDestroyed(), false)
+    assert.equal(first.parentChanges, undefined, 'hidden to the tray: still children')
+    tab.keep = false
+    const atClose = []
+    main.once('closed', () => atClose.push(first.getParentWindow(), second.getParentWindow()))
+    main.close()
+    // Electron closes a closing window's children at once, skipping their
+    // unsaved-work prompts: none is left a child by then.
+    assert.deepEqual(atClose, [null, null], `failFrame ${failFrame}`)
+    assert.equal(first.isDestroyed(), false)
+    assert.equal(second.isDestroyed(), false)
+  }
+})
+
+test('Stay after the main window began closing never gives the pop-out back to it; the next main window takes it once shown', () => {
   for (const platform of ['win32', 'linux']) {
     const f = fixture({ platform, choice: 1 })
+    const main = f.openerWindow
+    keepMainOpen(main).keep = false
     const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
     page.veto = true
     f.app.quitting = true
-    host.close()
-    // Detached while its unsaved-work prompt is up: the main window closing
-    // now (Windows destroys what it owns) cannot take the pop-out with it.
+    // Electron destroys a closing window a little later.
+    main.emit('close', closeEvent())
     assert.deepEqual(host.parentChanges, [null])
+    host.close()
     assert.equal(f.dialogs.length, 1)
-    assert.equal(host.isDestroyed(), false)
-    assert.equal(f.app.quitting, false, 'Stay stopped the quit')
+    assert.equal(host.isDestroyed(), false, 'Stay kept the draft')
     f.flush()
-    assert.deepEqual(host.parentChanges, [null, f.openerWindow])
-    assert.equal(host.getParentWindow(), f.openerWindow)
+    host.emit('focus')
+    assert.deepEqual(host.parentChanges, [null], 'never back to a closing main window')
+    // The quit stopped; Desktop opens a new main window, shown once ready.
+    const next = new main.constructor({})
+    next.hidden = true
+    f.setMain(next)
+    f.popouts.adoptAll()
+    assert.deepEqual(host.parentChanges, [null])
+    next.hidden = false
+    next.emit('show')
+    assert.deepEqual(host.parentChanges, [null, next])
     assert.deepEqual(host.skipTaskbars, platform === 'win32' ? [false] : undefined)
   }
 })
 
-test('a pop-out a quit closes (Leave) leaves the main window first and is not given back', () => {
-  const f = fixture({ choice: 0 })
-  const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
-  page.veto = true
-  f.app.quitting = true
+test('a pop-out opened while the main window was hidden or minimized becomes its child once it shows, restores or is focused, or the pop-out is', () => {
+  const cases = [
+    ['hidden', 'show', 'main'], ['minimized', 'restore', 'main'], ['minimized', 'focus', 'main'], ['minimized', 'focus', 'popout'],
+  ]
+  for (const failFrame of [false, true]) {
+    for (const [state, event, who] of cases) {
+      const f = fixture({ failFrame })
+      const main = f.openerWindow
+      main[state] = true
+      const { host } = failFrame ? plainPopout(f) : f.openPopout()
+      assert.equal('parent' in host.options, false)
+      host.emit('focus')
+      assert.equal(host.parentChanges, undefined, `not while ${state}`)
+      main[state] = false
+      ;(who === 'main' ? main : host).emit(event)
+      assert.deepEqual(host.parentChanges, [main], `${state} → ${who} ${event} (failFrame ${failFrame})`)
+      main.emit('focus')
+      assert.equal(host.parentChanges.length, 1, 'once')
+    }
+  }
+})
+
+test('a closed pop-out is never adopted again', () => {
+  const f = fixture()
+  const main = f.openerWindow
+  main.hidden = true
+  const { host } = f.openPopout()
   host.close()
-  assert.equal(host.isDestroyed(), true)
-  assert.deepEqual(host.parentChanges, [null])
   f.flush()
-  host.emit('focus')
-  assert.deepEqual(host.parentChanges, [null])
+  assert.equal(host.isDestroyed(), true)
+  main.hidden = false
+  main.emit('show')
+  assert.equal(host.parentChanges, undefined)
 })
 
 test('closing a pop-out outside a quit never takes it from the main window', () => {
   const f = fixture({ choice: 1 })
+  keepMainOpen(f.openerWindow)
   const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
   page.veto = true
   host.close()
@@ -993,46 +1061,26 @@ test('closing a pop-out outside a quit never takes it from the main window', () 
   assert.equal(host.isDestroyed(), false)
   assert.equal(host.parentChanges, undefined)
   assert.equal(host.getParentWindow(), f.openerWindow)
+  // Nor does hiding the main window to the tray.
+  f.openerWindow.close()
+  assert.equal(host.parentChanges, undefined)
 })
 
-test('a plain pop-out also leaves the main window in a quit and goes back once the quit stopped and it is used again', () => {
-  const f = fixture({ failFrame: true })
-  const { host } = plainPopout(f)
-  assert.equal(host.getParentWindow(), f.openerWindow)
-  f.app.quitting = true
-  // Its unsaved-work guard holds the close.
-  host.emit('close', { preventDefault() {} })
-  assert.deepEqual(host.parentChanges, [null])
-  host.emit('focus')
-  assert.deepEqual(host.parentChanges, [null], 'not while the quit goes on')
-  f.app.quitting = false
-  host.emit('focus')
-  assert.deepEqual(host.parentChanges, [null, f.openerWindow])
-  host.emit('focus')
-  assert.equal(host.parentChanges.length, 2, 'once')
-})
-
-test('a pop-out a quit took is given back only to a shown main window, and one opened on its own is never adopted', () => {
-  const f = fixture({ failFrame: true })
-  const { host } = plainPopout(f)
-  f.app.quitting = true
-  host.emit('close', { preventDefault() {} })
-  f.app.quitting = false
-  f.openerWindow.hidden = true
-  host.emit('focus')
-  assert.deepEqual(host.parentChanges, [null])
-  f.openerWindow.hidden = false
-  host.emit('focus')
-  assert.deepEqual(host.parentChanges, [null, f.openerWindow])
-
-  const lone = fixture({ main: false })
-  const { host: alone } = lone.openPopout()
-  assert.equal('parent' in alone.options, false)
-  lone.setMain(lone.openerWindow)
-  lone.app.quitting = true
-  alone.emit('close', { preventDefault() {} })
-  lone.app.quitting = false
-  alone.emit('focus')
-  lone.flush()
-  assert.equal(alone.parentChanges, undefined)
+test('the main window counts as shown from its own show and hide events, not isVisible (macOS reads an on-screen window as not visible)', () => {
+  const f = fixture()
+  const main = f.openerWindow
+  main.hidden = true
+  // Desktop starts watching a new main window before it shows.
+  f.popouts.adoptAll()
+  main.hidden = false
+  main.emit('show')
+  // Electron 44.4.5 on macOS: false for a window fully on screen.
+  main.isVisible = () => false
+  const { host } = f.openPopout()
+  assert.equal(host.options.parent, main)
+  main.emit('hide')
+  const { host: second } = f.openPopout(`${BASE}/activity-window?activity=3`)
+  assert.equal('parent' in second.options, false, 'hidden to the tray')
+  main.emit('show')
+  assert.equal(second.getParentWindow(), main)
 })

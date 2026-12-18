@@ -967,6 +967,10 @@ function createWindow({ showOnReady = true, initialUrl = null } = {}) {
   tabWindow = tabWindows.addPrimary({ bounds, theme: config.getTheme() })
   const window = tabWindow.window
   mainWindow = window
+  // Watched from before it shows; pop-outs left without a parent (a quit
+  // closed the last main window) become its children once it shows
+  // (brinq-mono #4113).
+  popouts.adoptAll()
 
   tabWindow.onceReady(() => {
     if (showOnReady && !recoveryWindow && !window.isDestroyed()) window.show()

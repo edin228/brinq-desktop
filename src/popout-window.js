@@ -36,8 +36,17 @@ function createPopoutWindows({
 }) {
   const windows = new Map()
   const byPage = new Map()
-  // Pop-outs a quit took from their parent (detachForQuit).
-  const detached = new WeakSet()
+  // Every app pop-out window open now, framed or plain.
+  const popoutWindows = new Set()
+  // Main windows already watched, and those closing for good (only a quit
+  // closes the main window; its close button hides it to the tray).
+  const watched = new WeakSet()
+  const closing = new WeakSet()
+  // Whether each watched main window is shown, from its own show and hide
+  // events: on macOS Electron 44.4.5's isVisible() is false for a window
+  // that is fully on screen (it reads NSWindowOcclusionStateVisible as
+  // occluded), so it is asked only once, when watching starts.
+  const shown = new WeakMap()
 
   // An app pop-out is a child of the main Brinq window, so clicking the main
   // window never hides it behind it (brinq-mono #4113). Never modal: the
@@ -48,7 +57,9 @@ function createPopoutWindows({
   function owner() {
     try {
       const window = parent()
-      return window && !window.isDestroyed() && window.isVisible() && !window.isMinimized() ? window : null
+      if (!window || window.isDestroyed() || closing.has(window)) return null
+      watch(window)
+      return shown.get(window) && !window.isMinimized() ? window : null
     } catch {
       return null
     }
@@ -61,31 +72,51 @@ function createPopoutWindows({
     return { ...(window ? { parent: window } : {}), modal: false, ...taskbar }
   }
 
-  // A quit destroys the main window once its own tabs have closed, and
-  // Windows destroys the windows it owns with it: a pop-out still asking
-  // about unsaved work would go without its answer. So a pop-out leaves its
-  // parent as soon as a quit closes it, and goes back once that quit has
-  // stopped and the pop-out stayed (Stay, or the person returns to it).
-  function detachForQuit(window) {
-    window.on('close', () => {
-      if (!isQuitting() || window.isDestroyed()) return
-      try {
-        if (!window.getParentWindow()) return
-        window.setParentWindow(null)
-        detached.add(window)
-      } catch {}
+  // A main window that closes for good takes its children with it, at once
+  // and without their unsaved-work prompts (Electron 44.4.5
+  // BrowserWindow::CloseImmediately). So every pop-out leaves it as soon as
+  // its close goes ahead, and it never takes a pop-out again. This listener
+  // comes after the tab window's own, which keeps the window (hides it to
+  // the tray) by preventing the close. When the main window shows again,
+  // pop-outs with no parent (opened while it was hidden or minimized, or
+  // left by a main window that closed) become its children.
+  function watch(main) {
+    if (watched.has(main)) return
+    // A minimized window was shown; minimizing is checked on its own.
+    shown.set(main, main.isVisible() || main.isMinimized())
+    watched.add(main)
+    main.on('show', () => shown.set(main, true))
+    main.on('hide', () => shown.set(main, false))
+    main.on('close', (event) => {
+      if (event?.defaultPrevented) return
+      closing.add(main)
+      for (const window of popoutWindows) {
+        try {
+          if (!window.isDestroyed() && window.getParentWindow()) window.setParentWindow(null)
+        } catch {}
+      }
     })
-    window.on('focus', () => readopt(window))
+    for (const name of ['show', 'restore', 'focus']) main.on(name, adoptAll)
   }
-  function readopt(window) {
-    if (!detached.has(window) || isQuitting() || window.isDestroyed()) return
+  function adopt(window) {
+    if (window.isDestroyed()) return
     const main = owner()
     if (!main) return
     try {
+      if (window.getParentWindow()) return
       window.setParentWindow(main)
-      detached.delete(window)
       if (platform === 'win32') window.setSkipTaskbar(false)
     } catch {}
+  }
+  // Also starts watching a new main window, so its show and hide are known.
+  function adoptAll() {
+    owner()
+    for (const window of popoutWindows) adopt(window)
+  }
+  function track(window) {
+    popoutWindows.add(window)
+    window.once('closed', () => popoutWindows.delete(window))
+    window.on('focus', () => adopt(window))
   }
 
   // Only the bounds the opening page asked for (window.open features) reach
@@ -221,8 +252,8 @@ function createPopoutWindows({
       fitToPage(bounds)
     })
 
-    guardUnload(page, host, () => { stayedAt = now(); schedule(() => readopt(host)) })
-    detachForQuit(host)
+    guardUnload(page, host, () => { stayedAt = now(); schedule(() => adopt(host)) })
+    track(host)
 
     // Windows gives keyboard focus to the window's own page when it is
     // activated (Alt+Tab, the taskbar). That page is empty: give it back.
@@ -320,7 +351,7 @@ function createPopoutWindows({
       ...options, width: 1100, height: 700, ...boundsOf(options), ...childOf(), autoHideMenuBar: true,
       webPreferences: { ...options.webPreferences, ...webPreferences },
     })
-    detachForQuit(window)
+    track(window)
     return { contents: window.webContents, window }
   }
 
@@ -341,6 +372,9 @@ function createPopoutWindows({
     reportTheme(contents, value) { byPage.get(contents)?.applyTheme(value) },
     themeOf: (window) => windows.get(window)?.theme() ?? null,
     count: () => windows.size,
+    // A new main window, before it shows: watched from now on, and open
+    // pop-outs become its children once it shows.
+    adoptAll,
   }
 }
 
