@@ -7,46 +7,73 @@ const POPOUT_BOUNDS = { width: 1100, height: 700 }
 const POPOUT_MIN_SIZE = { width: 320, height: 240 }
 const RECT_KEYS = ['x', 'y', 'width', 'height']
 
-// Parses optional positive integer width/height from window.open features.
-// Values below POPOUT_MIN_SIZE or not plain base-10 integers are ignored so
-// popoutWindowBounds falls back to POPOUT_BOUNDS per missing dimension.
-function parsePopoutSize(features) {
+// Parses window.open features: optional width/height (plain base-10
+// integers, at least POPOUT_MIN_SIZE) and left/top (plain base-10 integers,
+// negative for a display left of or above the primary one). Anything else is
+// ignored, so popoutWindowBounds falls back to POPOUT_BOUNDS per missing
+// dimension and centres a window without both left and top.
+function parsePopoutFeatures(features) {
   if (typeof features !== 'string' || !features) return undefined
-  const size = {}
+  const request = {}
   for (const rawToken of features.split(',')) {
     const token = rawToken.trim()
     const eq = token.indexOf('=')
     if (eq === -1) continue
     const key = token.slice(0, eq).trim().toLowerCase()
-    if (key !== 'width' && key !== 'height') continue
     const rawValue = token.slice(eq + 1).trim()
-    if (!/^[0-9]+$/.test(rawValue)) continue
-    const value = Number(rawValue)
-    if (Number.isSafeInteger(value) && value >= POPOUT_MIN_SIZE[key]) size[key] = value
+    if (key === 'width' || key === 'height') {
+      if (!/^[0-9]+$/.test(rawValue)) continue
+      const value = Number(rawValue)
+      if (Number.isSafeInteger(value) && value >= POPOUT_MIN_SIZE[key]) request[key] = value
+    } else if (key === 'left' || key === 'top') {
+      if (!/^-?[0-9]+$/.test(rawValue)) continue
+      const value = Number(rawValue)
+      if (Number.isSafeInteger(value)) request[key] = value
+    }
   }
-  return size.width || size.height ? size : undefined
+  return Object.keys(request).length ? request : undefined
 }
 
 function isFiniteRect(rect) {
   return !!rect && RECT_KEYS.every((key) => Number.isFinite(rect[key]))
 }
 
-// Places a pop-out window centered on the display holding its opener window,
-// shrinking width/height if that display's workArea is smaller. Falls back to
-// the default size with no position when no live opener window or display is
-// available.
-function popoutWindowBounds(opener, screen, size = POPOUT_BOUNDS) {
-  const width = Number.isFinite(size?.width) && size.width > 0 ? Math.round(size.width) : POPOUT_BOUNDS.width
-  const height = Number.isFinite(size?.height) && size.height > 0 ? Math.round(size.height) : POPOUT_BOUNDS.height
-  if (!opener || opener.isDestroyed?.() || typeof opener.getBounds !== 'function' ||
-      typeof screen?.getDisplayMatching !== 'function') {
-    return { width, height }
+const containsPoint = (rect, { x, y }) =>
+  isFiniteRect(rect) && x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+
+// The work area a pop-out asked to open at `point` belongs to: the display
+// holding that point, else the opener's (`fallback`).
+function workAreaAt(screen, point, fallback) {
+  const displays = screen?.getAllDisplays?.()
+  const holding = Array.isArray(displays) ? displays.find((display) => containsPoint(display?.bounds, point)) : null
+  return holding ? holding.workArea : fallback()
+}
+
+// Places a pop-out window on the display holding its opener window, shrinking
+// width/height if that display's workArea is smaller, and centres it there.
+// With left/top (both), the window opens at that point instead (the web's
+// cascade, brinq-mono #4088), on the display holding it, clamped so the whole
+// window (Desktop's header strip included) sits inside that workArea. A point
+// no display holds uses the opener's display, or with no opener the nearest
+// one: Electron would otherwise apply the raw left/top itself. Falls back to
+// the size with no position when no display is available.
+function popoutWindowBounds(opener, screen, request = POPOUT_BOUNDS) {
+  const width = Number.isFinite(request?.width) && request.width > 0 ? Math.round(request.width) : POPOUT_BOUNDS.width
+  const height = Number.isFinite(request?.height) && request.height > 0 ? Math.round(request.height) : POPOUT_BOUNDS.height
+  const point = Number.isSafeInteger(request?.left) && Number.isSafeInteger(request?.top)
+    ? { x: request.left, y: request.top } : null
+  const liveOpener = !!opener && !opener.isDestroyed?.() && typeof opener.getBounds === 'function'
+  const openerArea = () => {
+    const bounds = opener.getBounds()
+    return isFiniteRect(bounds) ? screen.getDisplayMatching(bounds)?.workArea : null
   }
   let area
   try {
-    const bounds = opener.getBounds()
-    if (!isFiniteRect(bounds)) return { width, height }
-    area = screen.getDisplayMatching(bounds)?.workArea
+    if (liveOpener && typeof screen?.getDisplayMatching === 'function') {
+      area = point ? workAreaAt(screen, point, openerArea) : openerArea()
+    } else if (point) {
+      area = workAreaAt(screen, point, () => screen?.getDisplayNearestPoint?.(point)?.workArea)
+    }
   } catch {
     return { width, height }
   }
@@ -56,9 +83,12 @@ function popoutWindowBounds(opener, screen, size = POPOUT_BOUNDS) {
   if (areaWidth <= 0 || areaHeight <= 0) return { width, height }
   const fitWidth = Math.min(width, areaWidth)
   const fitHeight = Math.min(height, areaHeight)
+  const areaX = Math.round(area.x)
+  const areaY = Math.round(area.y)
+  const clamp = (value, low, span) => Math.max(low, Math.min(value, low + span))
   return {
-    x: Math.round(area.x) + Math.floor((areaWidth - fitWidth) / 2),
-    y: Math.round(area.y) + Math.floor((areaHeight - fitHeight) / 2),
+    x: point ? clamp(point.x, areaX, areaWidth - fitWidth) : areaX + Math.floor((areaWidth - fitWidth) / 2),
+    y: point ? clamp(point.y, areaY, areaHeight - fitHeight) : areaY + Math.floor((areaHeight - fitHeight) / 2),
     width: fitWidth,
     height: fitHeight,
   }
@@ -131,8 +161,8 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
     }
   }
 
-  function popoutBounds(wc, size) {
-    return popoutWindowBounds(openerWindow(wc), screen, size)
+  function popoutBounds(wc, request) {
+    return popoutWindowBounds(openerWindow(wc), screen, request)
   }
 
   function validateSender(event, roles = APP_ROLES) {
@@ -245,14 +275,14 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
       // page loaded here would not (Sec-Fetch-Site: none, measured on
       // Electron 44.4.5).
       const nativeOpen = !details.frameName && !details.features
-      const popoutSize = parsePopoutSize(details.features)
+      const popoutRequest = parsePopoutFeatures(details.features)
       if (privileged && popoutHost && !details.postBody && !nativeOpen) {
         return {
           action: 'allow',
           // As below: an email pop-out with a draft outlives its opener.
           outlivesOpener: true,
           overrideBrowserWindowOptions: {
-            ...popoutBounds(wc, popoutSize), autoHideMenuBar: true,
+            ...popoutBounds(wc, popoutRequest), autoHideMenuBar: true,
             webPreferences: appPreferences(true, target),
           },
           // Desktop's own frame and header around the page (popout-window.js).
@@ -269,7 +299,7 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
           // draft) stays open when the tab that opened it closes.
           outlivesOpener: privileged,
           overrideBrowserWindowOptions: {
-            ...popoutBounds(wc, popoutSize), autoHideMenuBar: true,
+            ...popoutBounds(wc, popoutRequest), autoHideMenuBar: true,
             webPreferences: appPreferences(privileged, target),
           },
         }
@@ -331,4 +361,4 @@ function createWindowSecurity({ baseUrl, preloadPath, openExternal, BrowserWindo
   }
 }
 
-module.exports = { createWindowSecurity, resolveBaseUrl, popoutWindowBounds, POPOUT_BOUNDS, APP_ROLES }
+module.exports = { createWindowSecurity, resolveBaseUrl, popoutWindowBounds, POPOUT_BOUNDS, POPOUT_MIN_SIZE, APP_ROLES }

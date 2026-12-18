@@ -328,6 +328,13 @@ function stubScreen(displays) {
       }
       return best
     },
+    getAllDisplays: () => displays,
+    getDisplayNearestPoint(point) {
+      const distance = ({ x, y, width, height }) =>
+        Math.hypot(Math.max(x - point.x, 0, point.x - (x + width)), Math.max(y - point.y, 0, point.y - (y + height)))
+      return displays.reduce((best, display) =>
+        distance(display.bounds || display.workArea) < distance(best.bounds || best.workArea) ? display : best)
+    },
   }
 }
 
@@ -526,4 +533,101 @@ test('setWindowOpenHandler honours requested pop-out size, clamps oversized requ
   assert.equal(clamped.y, 1080)
   assert.equal(clamped.width, 620)
   assert.equal(clamped.height, 600)
+})
+
+// #4095: the web cascades activity pop-outs with left/top (brinq-mono #4088).
+const CASCADE_DISPLAYS = [
+  { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
+  { bounds: { x: 1920, y: 0, width: 1366, height: 768 }, workArea: { x: 1920, y: 0, width: 1366, height: 728 } },
+  { bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, workArea: { x: -1920, y: 0, width: 1920, height: 1040 } },
+]
+
+test('pop-out bounds honour left/top, clamped so the whole window sits in the work area of the display holding that point', () => {
+  const screen = stubScreen(CASCADE_DISPLAYS)
+  const opener = { getBounds: () => ({ x: 100, y: 100, width: 1200, height: 800 }), isDestroyed: () => false }
+  const at = (left, top, size = { width: 680, height: 760 }) => popoutWindowBounds(opener, screen, { ...size, left, top })
+
+  // On the opener's display: the position is used as given.
+  assert.deepEqual(at(232, 152), { x: 232, y: 152, width: 680, height: 760 })
+  // Right and bottom edges: pulled back so the whole window fits.
+  assert.deepEqual(at(1500, 100), { x: 1240, y: 100, width: 680, height: 760 })
+  assert.deepEqual(at(100, 500), { x: 100, y: 280, width: 680, height: 760 })
+  // A point in the taskbar (inside the display, outside its work area).
+  assert.deepEqual(at(100, 1060), { x: 100, y: 280, width: 680, height: 760 })
+  // A point no display holds: the opener's display, clamped.
+  assert.deepEqual(at(9000, 9000), { x: 1240, y: 280, width: 680, height: 760 })
+  assert.deepEqual(at(-9000, -9000), { x: 0, y: 0, width: 680, height: 760 })
+  // Another display: placed there, with the size fitted to its smaller work area.
+  assert.deepEqual(at(2000, 100), { x: 2000, y: 0, width: 680, height: 728 })
+  assert.deepEqual(at(3200, 300), { x: 2606, y: 0, width: 680, height: 728 })
+  // A display left of the primary one (negative coordinates).
+  assert.deepEqual(at(-1800, 50), { x: -1800, y: 50, width: 680, height: 760 })
+  assert.deepEqual(at(-100, 50), { x: -680, y: 50, width: 680, height: 760 })
+  // An oversized window: the size fits first, then the position.
+  assert.deepEqual(at(10, 10, { width: 4000, height: 3000 }), { x: 0, y: 0, width: 1920, height: 1040 })
+  // Without a position (or half of one): centred on the opener's display, as before.
+  const centred = { x: 620, y: 140, width: 680, height: 760 }
+  assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760 }), centred)
+  assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760, left: 232 }), centred)
+  assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760, top: 152 }), centred)
+})
+
+test('pop-out bounds with left/top and no opener still clamp: the display holding the point, else the nearest one', () => {
+  const screen = stubScreen(CASCADE_DISPLAYS)
+  for (const opener of [null, { getBounds: () => ({ x: 0, y: 0, width: 10, height: 10 }), isDestroyed: () => true }]) {
+    assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760, left: 2000, top: 100 }),
+      { x: 2000, y: 0, width: 680, height: 728 })
+    assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760, left: 9000, top: 100 }),
+      { x: 2606, y: 0, width: 680, height: 728 })
+    assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760, left: -9000, top: 100 }),
+      { x: -1920, y: 100, width: 680, height: 760 })
+    // No position and no opener: the size only, as before.
+    assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760 }), { width: 680, height: 760 })
+  }
+  // No screen at all: the size only.
+  assert.deepEqual(popoutWindowBounds(null, undefined, { width: 680, height: 760, left: 232, top: 152 }), { width: 680, height: 760 })
+})
+
+test('setWindowOpenHandler carries the cascade position into framed and plain pop-outs, and ignores invalid or half positions', () => {
+  const screen = stubScreen(CASCADE_DISPLAYS)
+  const url = 'http://localhost:3004/activity-window?activity=1'
+  let openerWindow = { getBounds: () => ({ x: 100, y: 100, width: 1200, height: 800 }), isDestroyed: () => false }
+  const BrowserWindow = { fromWebContents: () => openerWindow }
+
+  for (const withHost of [false, true]) {
+    openerWindow = { getBounds: () => ({ x: 100, y: 100, width: 1200, height: 800 }), isDestroyed: () => false }
+    const f = fixture('main', 'http://localhost:3004/emails', { BrowserWindow, screen })
+    if (withHost) {
+      f.policy.setPopoutHost({ open: () => ({ contents: f.windowAt(url).webContents, window: f.windowAt(url) }), openPlain: () => {} })
+    }
+    let n = 0
+    const open = (features) => f.wc.popup({ url, frameName: `brinq-activity-${++n}`, features, disposition: 'new-window' }).overrideBrowserWindowOptions
+    const place = (features) => { const o = open(features); return { x: o.x, y: o.y, width: o.width, height: o.height } }
+
+    // The #4088 strings: the first pop-out has no position, the next steps on from it.
+    assert.deepEqual(place('popup,width=680,height=760'), { x: 620, y: 140, width: 680, height: 760 })
+    assert.deepEqual(place('popup,width=680,height=760,left=652,top=172'), { x: 652, y: 172, width: 680, height: 760 })
+    assert.deepEqual(place('popup, WIDTH = 680 , HEIGHT = 760 , LEFT = -1800 , TOP = 50 '), { x: -1800, y: 50, width: 680, height: 760 })
+    assert.deepEqual(place('popup,width=680,height=760,left=1500,top=900'), { x: 1240, y: 280, width: 680, height: 760 })
+    assert.deepEqual(place('popup,width=680,height=760,left=2000,top=100'), { x: 2000, y: 0, width: 680, height: 728 })
+
+    // Invalid values, or only one of the two, centre as before.
+    for (const position of [
+      'left=232', 'top=152', 'left=1e3,top=5', 'left=+5,top=5', 'left=1.5,top=5', 'left=abc,top=5',
+      'left=,top=5', 'left=5,top=-', 'left=99999999999999999999,top=5', 'left=5px,top=5', 'left=5=6,top=5',
+    ]) {
+      assert.deepEqual(place(`popup,width=680,height=760,${position}`), { x: 620, y: 140, width: 680, height: 760 }, position)
+    }
+    // A position with no size keeps the default size.
+    assert.deepEqual(place('left=232,top=152'), { x: 232, y: 152, width: 1100, height: 700 })
+
+    // No opener window: Electron would otherwise apply the raw left/top itself,
+    // so the override always carries a clamped position.
+    openerWindow = null
+    const leaked = open('popup,width=680,height=760,left=9000,top=9000')
+    assert.equal(leaked.x, 2606)
+    assert.equal(leaked.y, 0)
+    assert.equal(leaked.width, 680)
+    assert.equal(leaked.height, 728)
+  }
 })
