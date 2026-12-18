@@ -31,9 +31,62 @@ function createPopoutWindows({
   setTimer = setTimeout, clearTimer = clearTimeout,
   // Monotonic: a wall-clock change must not stretch the wait after Stay.
   now = () => performance.now(),
+  // The main Brinq window, whose children app pop-outs are; null if none.
+  parent = () => null,
 }) {
   const windows = new Map()
   const byPage = new Map()
+  // Pop-outs a quit took from their parent (detachForQuit).
+  const detached = new WeakSet()
+
+  // An app pop-out is a child of the main Brinq window, so clicking the main
+  // window never hides it behind it (brinq-mono #4113). Never modal: the
+  // main window keeps taking input, and the pop-out moves, minimizes and
+  // closes on its own. Only a shown main window takes a pop-out: Windows
+  // hides the windows a minimized owner owns, and macOS the children of a
+  // hidden or minimized parent (Brinq's close button hides it to the tray).
+  function owner() {
+    try {
+      const window = parent()
+      return window && !window.isDestroyed() && window.isVisible() && !window.isMinimized() ? window : null
+    } catch {
+      return null
+    }
+  }
+  // Windows gives an owned window no taskbar button of its own; Electron
+  // adds one back for skipTaskbar: false (ITaskbarList AddTab; not measured).
+  const taskbar = platform === 'win32' ? { skipTaskbar: false } : {}
+  const childOf = () => {
+    const window = owner()
+    return { ...(window ? { parent: window } : {}), modal: false, ...taskbar }
+  }
+
+  // A quit destroys the main window once its own tabs have closed, and
+  // Windows destroys the windows it owns with it: a pop-out still asking
+  // about unsaved work would go without its answer. So a pop-out leaves its
+  // parent as soon as a quit closes it, and goes back once that quit has
+  // stopped and the pop-out stayed (Stay, or the person returns to it).
+  function detachForQuit(window) {
+    window.on('close', () => {
+      if (!isQuitting() || window.isDestroyed()) return
+      try {
+        if (!window.getParentWindow()) return
+        window.setParentWindow(null)
+        detached.add(window)
+      } catch {}
+    })
+    window.on('focus', () => readopt(window))
+  }
+  function readopt(window) {
+    if (!detached.has(window) || isQuitting() || window.isDestroyed()) return
+    const main = owner()
+    if (!main) return
+    try {
+      window.setParentWindow(main)
+      detached.delete(window)
+      if (platform === 'win32') window.setSkipTaskbar(false)
+    } catch {}
+  }
 
   // Only the bounds the opening page asked for (window.open features) reach
   // the frame; none of its other options do.
@@ -59,6 +112,7 @@ function createPopoutWindows({
       host = new BrowserWindow({
         width: 1100, height: 700,
         ...boundsOf(options),
+        ...childOf(),
         icon,
         title: 'Brinq',
         autoHideMenuBar: true,
@@ -167,7 +221,8 @@ function createPopoutWindows({
       fitToPage(bounds)
     })
 
-    guardUnload(page, host, () => { stayedAt = now() })
+    guardUnload(page, host, () => { stayedAt = now(); schedule(() => readopt(host)) })
+    detachForQuit(host)
 
     // Windows gives keyboard focus to the window's own page when it is
     // activated (Alt+Tab, the taskbar). That page is empty: give it back.
@@ -262,9 +317,10 @@ function createPopoutWindows({
   // The window an app pop-out had before: Electron's own, native frame.
   function openPlain({ options = {}, webPreferences }) {
     const window = new BrowserWindow({
-      ...options, width: 1100, height: 700, ...boundsOf(options), autoHideMenuBar: true,
+      ...options, width: 1100, height: 700, ...boundsOf(options), ...childOf(), autoHideMenuBar: true,
       webPreferences: { ...options.webPreferences, ...webPreferences },
     })
+    detachForQuit(window)
     return { contents: window.webContents, window }
   }
 

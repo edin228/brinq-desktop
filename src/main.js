@@ -125,6 +125,8 @@ const popouts = createPopoutWindows({
   }),
   isQuitting: () => !!app.isQuitting,
   requestQuit: () => app.quit(),
+  // App pop-outs are children of the main window (brinq-mono #4113).
+  parent: () => mainWindow,
 })
 windowSecurity.setPopoutHost(popouts)
 // Brinq quits only from its main window: while another Brinq window has

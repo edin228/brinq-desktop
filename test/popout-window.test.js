@@ -52,7 +52,7 @@ function fakeContents(session, url = '') {
   return wc
 }
 
-function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false, failLayout = false, screen } = {}) {
+function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true, failFrame = false, failHeader = false, failAttach = false, failLayout = false, screen, main = true } = {}) {
   const clock = { now: 1000 }
   const timers = new Map()
   let timerId = 0
@@ -80,9 +80,14 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
       this.destroyed = false
       this.titles = []
       this.overlays = []
+      this.parentWindow = options.parent ?? null
       windows.push(this)
     }
     isDestroyed() { return this.destroyed }
+    isVisible() { return !this.hidden && !this.minimized }
+    getParentWindow() { return this.parentWindow }
+    setParentWindow(window) { (this.parentChanges ||= []).push(window); this.parentWindow = window }
+    setSkipTaskbar(skip) { (this.skipTaskbars ||= []).push(skip) }
     isMinimized() { return !!this.minimized }
     isMaximized() { return !!this.maximized }
     isFullScreen() { return !!this.fullScreen }
@@ -142,13 +147,17 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     setTimer: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId },
     clearTimer: (id) => timers.delete(id),
     now: () => clock.now,
+    parent: () => mainWindow,
   })
+  let mainWindow = null
   const runTimers = () => { const due = [...timers.values()]; timers.clear(); for (const { fn } of due) fn() }
   security.setPopoutHost(popouts)
   // The opening page: Home in the main window.
   const opener = fakeContents(session, `${BASE}/emails`)
   const openerWindow = new BrowserWindow({ webContents: opener })
   security.register(opener, 'main', undefined, openerWindow)
+  // The main Brinq window, which app pop-outs are children of (#4113).
+  if (main) mainWindow = openerWindow
   windows.length = 0
   const eventOf = (wc) => ({ sender: wc, senderFrame: wc.mainFrame })
 
@@ -161,7 +170,7 @@ function fixture({ platform = 'win32', theme = 'light', choice = 1, guard = true
     const [header, page] = host ? host.children.map((view) => view.webContents) : []
     return { result, contents, guest, host, header, page, headerView: host?.children[0], pageView: host?.children[1] }
   }
-  return { security, popouts, opener, openerWindow, app, flush, windows, views, dialogs, external, session, eventOf, openPopout, timers, runTimers, clock }
+  return { security, popouts, opener, openerWindow, setMain: (window) => { mainWindow = window }, app, flush, windows, views, dialogs, external, session, eventOf, openPopout, timers, runTimers, clock }
 }
 
 test('a pop-out has the main window frame: no native title bar, themed window buttons, the header above the page', () => {
@@ -860,4 +869,170 @@ test('the plain fallback window keeps Electron own handling of page requests', (
   assert.equal(host.options.titleBarStyle, undefined)
   assert.equal(host.webContents.listenerCount('content-bounds-updated'), 0)
   assert.equal(f.views.every((view) => view.webContents.listenerCount('content-bounds-updated') === 0), true)
+})
+
+// #4113: app pop-outs are children of the main Brinq window, so a click on the
+// main window never hides them behind it. Never modal.
+function plainPopout(f, url = `${BASE}/activity-window?activity=2`) {
+  const guest = fakeContents(f.session, url)
+  const result = f.opener.popup({ url, frameName: 'activity', disposition: 'new-window', features: 'popup,width=680,height=760' })
+  result.createWindow({ ...result.overrideBrowserWindowOptions, show: true, webContents: guest })
+  return { host: f.windows.at(-1), page: guest }
+}
+
+const UNSET_ABILITIES = ['movable', 'minimizable', 'closable', 'resizable', 'focusable', 'enabled']
+
+test('an app pop-out, framed or plain, is a non-modal child of the main window that moves, minimizes and closes on its own', () => {
+  for (const failFrame of [false, true]) {
+    const f = fixture({ failFrame })
+    const { host } = failFrame ? plainPopout(f) : f.openPopout()
+    assert.equal(host.options.titleBarStyle, failFrame ? undefined : 'hidden')
+    assert.equal(host.options.parent, f.openerWindow, `parent (failFrame ${failFrame})`)
+    assert.equal(host.options.modal, false, 'the main window keeps taking input')
+    for (const key of UNSET_ABILITIES) assert.equal(host.options[key], undefined, key)
+    // The main window itself is never disabled or touched.
+    assert.equal(f.openerWindow.parentChanges, undefined)
+  }
+})
+
+test('a pop-out opened from any Brinq window is a child of the main window, not of its opener window', () => {
+  for (const failFrame of [false, true]) {
+    const f = fixture({ failFrame })
+    const main = new f.openerWindow.constructor({})
+    f.setMain(main)
+    const { host } = failFrame ? plainPopout(f) : f.openPopout()
+    assert.equal(host.options.parent, main)
+    assert.notEqual(host.options.parent, f.openerWindow)
+  }
+})
+
+test('with no shown main window (none, closed, hidden to the tray, minimized, unreadable) a pop-out opens on its own, still non-modal', () => {
+  const states = {
+    none: () => null,
+    closed: (main) => { main.destroyed = true; return main },
+    hidden: (main) => { main.hidden = true; return main },
+    minimized: (main) => { main.minimized = true; return main },
+  }
+  for (const failFrame of [false, true]) {
+    for (const [name, apply] of Object.entries(states)) {
+      const f = fixture({ failFrame })
+      const main = new f.openerWindow.constructor({})
+      f.setMain(apply(main))
+      const { host } = failFrame ? plainPopout(f) : f.openPopout()
+      assert.equal('parent' in host.options, false, `${name} (failFrame ${failFrame})`)
+      assert.equal(host.options.modal, false)
+    }
+    const f = fixture({ failFrame })
+    const main = new f.openerWindow.constructor({})
+    main.isVisible = () => { throw new Error('gone') }
+    f.setMain(main)
+    const { host } = failFrame ? plainPopout(f) : f.openPopout()
+    assert.equal('parent' in host.options, false, 'unreadable')
+  }
+})
+
+test('on Windows a pop-out keeps its own taskbar button (skipTaskbar false); other platforms leave it alone', () => {
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    for (const failFrame of [false, true]) {
+      const f = fixture({ platform, failFrame })
+      const { host } = failFrame ? plainPopout(f) : f.openPopout()
+      if (platform === 'win32') assert.equal(host.options.skipTaskbar, false, `win32 (failFrame ${failFrame})`)
+      else assert.equal('skipTaskbar' in host.options, false, `${platform} (failFrame ${failFrame})`)
+    }
+  }
+})
+
+test('a child pop-out keeps #4095 placement and #4045 sizing', () => {
+  const { f, host, page } = activityPopout()
+  assert.equal(host.options.parent, f.openerWindow)
+  assert.deepEqual({ x: host.options.x, y: host.options.y }, { x: 232, y: 152 })
+  resizeRequest(page, { x: 196, y: 120, width: 688, height: 464 })
+  assert.deepEqual(host.contentSizes, [[680, 464]])
+  assert.equal(host.moves, undefined)
+})
+
+test('a quit takes a pop-out from the main window before that window can close; Stay gives it back', () => {
+  for (const platform of ['win32', 'linux']) {
+    const f = fixture({ platform, choice: 1 })
+    const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+    page.veto = true
+    f.app.quitting = true
+    host.close()
+    // Detached while its unsaved-work prompt is up: the main window closing
+    // now (Windows destroys what it owns) cannot take the pop-out with it.
+    assert.deepEqual(host.parentChanges, [null])
+    assert.equal(f.dialogs.length, 1)
+    assert.equal(host.isDestroyed(), false)
+    assert.equal(f.app.quitting, false, 'Stay stopped the quit')
+    f.flush()
+    assert.deepEqual(host.parentChanges, [null, f.openerWindow])
+    assert.equal(host.getParentWindow(), f.openerWindow)
+    assert.deepEqual(host.skipTaskbars, platform === 'win32' ? [false] : undefined)
+  }
+})
+
+test('a pop-out a quit closes (Leave) leaves the main window first and is not given back', () => {
+  const f = fixture({ choice: 0 })
+  const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+  page.veto = true
+  f.app.quitting = true
+  host.close()
+  assert.equal(host.isDestroyed(), true)
+  assert.deepEqual(host.parentChanges, [null])
+  f.flush()
+  host.emit('focus')
+  assert.deepEqual(host.parentChanges, [null])
+})
+
+test('closing a pop-out outside a quit never takes it from the main window', () => {
+  const f = fixture({ choice: 1 })
+  const { host, page } = f.openPopout(`${BASE}/email/popout?id=1`)
+  page.veto = true
+  host.close()
+  f.flush()
+  assert.equal(host.isDestroyed(), false)
+  assert.equal(host.parentChanges, undefined)
+  assert.equal(host.getParentWindow(), f.openerWindow)
+})
+
+test('a plain pop-out also leaves the main window in a quit and goes back once the quit stopped and it is used again', () => {
+  const f = fixture({ failFrame: true })
+  const { host } = plainPopout(f)
+  assert.equal(host.getParentWindow(), f.openerWindow)
+  f.app.quitting = true
+  // Its unsaved-work guard holds the close.
+  host.emit('close', { preventDefault() {} })
+  assert.deepEqual(host.parentChanges, [null])
+  host.emit('focus')
+  assert.deepEqual(host.parentChanges, [null], 'not while the quit goes on')
+  f.app.quitting = false
+  host.emit('focus')
+  assert.deepEqual(host.parentChanges, [null, f.openerWindow])
+  host.emit('focus')
+  assert.equal(host.parentChanges.length, 2, 'once')
+})
+
+test('a pop-out a quit took is given back only to a shown main window, and one opened on its own is never adopted', () => {
+  const f = fixture({ failFrame: true })
+  const { host } = plainPopout(f)
+  f.app.quitting = true
+  host.emit('close', { preventDefault() {} })
+  f.app.quitting = false
+  f.openerWindow.hidden = true
+  host.emit('focus')
+  assert.deepEqual(host.parentChanges, [null])
+  f.openerWindow.hidden = false
+  host.emit('focus')
+  assert.deepEqual(host.parentChanges, [null, f.openerWindow])
+
+  const lone = fixture({ main: false })
+  const { host: alone } = lone.openPopout()
+  assert.equal('parent' in alone.options, false)
+  lone.setMain(lone.openerWindow)
+  lone.app.quitting = true
+  alone.emit('close', { preventDefault() {} })
+  lone.app.quitting = false
+  alone.emit('focus')
+  lone.flush()
+  assert.equal(alone.parentChanges, undefined)
 })
