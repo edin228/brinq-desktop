@@ -217,10 +217,13 @@ function createPopoutWindows({
       settle = setTimer(() => { settle = null; layout() }, SETTLE_MS)
     }
 
+    // The display's work area caps a page request, unless it cannot even
+    // hold the minimum size (a degenerate display reading): then no cap.
     function workArea() {
       try {
         const area = screen?.getDisplayMatching?.(host.getBounds())?.workArea
-        return area && Number.isFinite(area.width) && Number.isFinite(area.height) ? area : null
+        return area && Number.isFinite(area.width) && Number.isFinite(area.height) &&
+          area.width >= POPOUT_MIN_SIZE.width && area.height >= POPOUT_MIN_SIZE.height ? area : null
       } catch {
         return null
       }

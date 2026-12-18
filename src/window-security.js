@@ -8,10 +8,11 @@ const POPOUT_MIN_SIZE = { width: 320, height: 240 }
 const RECT_KEYS = ['x', 'y', 'width', 'height']
 
 // Parses window.open features: optional width/height (plain base-10
-// integers, at least POPOUT_MIN_SIZE) and left/top (plain base-10 integers,
-// negative for a display left of or above the primary one). Anything else is
-// ignored, so popoutWindowBounds falls back to POPOUT_BOUNDS per missing
-// dimension and centres a window without both left and top.
+// integers, at least POPOUT_MIN_SIZE) and left/top (plain base-10 integers
+// with an optional sign, negative for a display left of or above the primary
+// one, within the 32-bit range Electron's screen API converts points to).
+// Anything else is ignored, so popoutWindowBounds falls back to POPOUT_BOUNDS
+// per missing dimension and centres a window without both left and top.
 function parsePopoutFeatures(features) {
   if (typeof features !== 'string' || !features) return undefined
   const request = {}
@@ -26,27 +27,36 @@ function parsePopoutFeatures(features) {
       const value = Number(rawValue)
       if (Number.isSafeInteger(value) && value >= POPOUT_MIN_SIZE[key]) request[key] = value
     } else if (key === 'left' || key === 'top') {
-      if (!/^-?[0-9]+$/.test(rawValue)) continue
+      if (!/^[+-]?[0-9]+$/.test(rawValue)) continue
       const value = Number(rawValue)
-      if (Number.isSafeInteger(value)) request[key] = value
+      if (isPosition(value)) request[key] = value
     }
   }
   return Object.keys(request).length ? request : undefined
 }
 
+const MAX_POSITION = 2 ** 31 - 1
+const isPosition = (value) => Number.isSafeInteger(value) && Math.abs(value) <= MAX_POSITION
+
 function isFiniteRect(rect) {
   return !!rect && RECT_KEYS.every((key) => Number.isFinite(rect[key]))
 }
 
+const usableArea = (rect) => isFiniteRect(rect) && Math.floor(rect.width) > 0 && Math.floor(rect.height) > 0
+
 const containsPoint = (rect, { x, y }) =>
   isFiniteRect(rect) && x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 
-// The work area a pop-out asked to open at `point` belongs to: the display
-// holding that point, else the opener's (`fallback`).
-function workAreaAt(screen, point, fallback) {
-  const displays = screen?.getAllDisplays?.()
-  const holding = Array.isArray(displays) ? displays.find((display) => containsPoint(display?.bounds, point)) : null
-  return holding ? holding.workArea : fallback()
+// The first lookup that yields a usable work area; one that throws or finds
+// none (a stale opener, an empty work area) leaves the next to try.
+function firstArea(lookups) {
+  for (const lookup of lookups) {
+    try {
+      const area = lookup()
+      if (usableArea(area)) return area
+    } catch {}
+  }
+  return null
 }
 
 // Places a pop-out window on the display holding its opener window, shrinking
@@ -54,33 +64,27 @@ function workAreaAt(screen, point, fallback) {
 // With left/top (both), the window opens at that point instead (the web's
 // cascade, brinq-mono #4088), on the display holding it, clamped so the whole
 // window (Desktop's header strip included) sits inside that workArea. A point
-// no display holds uses the opener's display, or with no opener the nearest
-// one: Electron would otherwise apply the raw left/top itself. Falls back to
-// the size with no position when no display is available.
+// no display holds uses the opener's display, else the nearest one. Electron
+// would otherwise apply the raw left/top itself, so a position that finds no
+// display is cleared (x/y undefined) rather than left out. Without a position
+// and no display, the size only.
 function popoutWindowBounds(opener, screen, request = POPOUT_BOUNDS) {
   const width = Number.isFinite(request?.width) && request.width > 0 ? Math.round(request.width) : POPOUT_BOUNDS.width
   const height = Number.isFinite(request?.height) && request.height > 0 ? Math.round(request.height) : POPOUT_BOUNDS.height
-  const point = Number.isSafeInteger(request?.left) && Number.isSafeInteger(request?.top)
-    ? { x: request.left, y: request.top } : null
-  const liveOpener = !!opener && !opener.isDestroyed?.() && typeof opener.getBounds === 'function'
+  const point = isPosition(request?.left) && isPosition(request?.top) ? { x: request.left, y: request.top } : null
   const openerArea = () => {
+    if (!opener || opener.isDestroyed?.()) return null
     const bounds = opener.getBounds()
     return isFiniteRect(bounds) ? screen.getDisplayMatching(bounds)?.workArea : null
   }
-  let area
-  try {
-    if (liveOpener && typeof screen?.getDisplayMatching === 'function') {
-      area = point ? workAreaAt(screen, point, openerArea) : openerArea()
-    } else if (point) {
-      area = workAreaAt(screen, point, () => screen?.getDisplayNearestPoint?.(point)?.workArea)
-    }
-  } catch {
-    return { width, height }
-  }
-  if (!isFiniteRect(area)) return { width, height }
+  const area = firstArea(point ? [
+    () => screen.getAllDisplays().find((display) => containsPoint(display?.bounds, point))?.workArea,
+    openerArea,
+    () => screen.getDisplayNearestPoint(point)?.workArea,
+  ] : [openerArea])
+  if (!area) return point ? { width, height, x: undefined, y: undefined } : { width, height }
   const areaWidth = Math.floor(area.width)
   const areaHeight = Math.floor(area.height)
-  if (areaWidth <= 0 || areaHeight <= 0) return { width, height }
   const fitWidth = Math.min(width, areaWidth)
   const fitHeight = Math.min(height, areaHeight)
   const areaX = Math.round(area.x)

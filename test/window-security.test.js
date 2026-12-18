@@ -584,8 +584,37 @@ test('pop-out bounds with left/top and no opener still clamp: the display holdin
     // No position and no opener: the size only, as before.
     assert.deepEqual(popoutWindowBounds(opener, screen, { width: 680, height: 760 }), { width: 680, height: 760 })
   }
-  // No screen at all: the size only.
-  assert.deepEqual(popoutWindowBounds(null, undefined, { width: 680, height: 760, left: 232, top: 152 }), { width: 680, height: 760 })
+  // No screen at all: the size, and the position cleared so Electron cannot apply it raw.
+  const unplaced = popoutWindowBounds(null, undefined, { width: 680, height: 760, left: 232, top: 152 })
+  assert.deepEqual(unplaced, { width: 680, height: 760, x: undefined, y: undefined })
+  // As Electron merges the parsed features with the override (guest-window-manager.ts).
+  const merged = { x: 232, y: 152, width: 680, height: 760, ...unplaced }
+  assert.equal(merged.x, undefined)
+  assert.equal(merged.y, undefined)
+})
+
+test('pop-out bounds try each display lookup on its own: one that throws or finds no work area leaves the next', () => {
+  const [primary, side] = CASCADE_DISPLAYS
+  const opener = { getBounds: () => ({ x: 100, y: 100, width: 1200, height: 800 }), isDestroyed: () => false }
+  const request = { width: 680, height: 760, left: 9000, top: 9000 }
+  const throwing = () => { throw new Error('display lookup failed') }
+  // getAllDisplays throws: the opener's display still places the window.
+  assert.deepEqual(popoutWindowBounds(opener, { ...stubScreen(CASCADE_DISPLAYS), getAllDisplays: throwing }, request),
+    { x: 1240, y: 280, width: 680, height: 760 })
+  // A stale opener whose getBounds throws: the nearest display.
+  const stale = { getBounds: throwing, isDestroyed: () => false }
+  assert.deepEqual(popoutWindowBounds(stale, stubScreen(CASCADE_DISPLAYS), request), { x: 2606, y: 0, width: 680, height: 728 })
+  // The display holding the point has an empty work area: the opener's display.
+  const empty = stubScreen([{ ...side, workArea: { x: 1920, y: 0, width: 0, height: 0 } }, primary])
+  empty.getDisplayMatching = () => primary
+  assert.deepEqual(popoutWindowBounds(opener, empty, { ...request, left: 2000, top: 100 }), { x: 1240, y: 100, width: 680, height: 760 })
+  // Every lookup fails: the position is cleared, never left to Electron.
+  const broken = { getAllDisplays: throwing, getDisplayMatching: throwing, getDisplayNearestPoint: throwing }
+  assert.deepEqual(popoutWindowBounds(opener, broken, request), { width: 680, height: 760, x: undefined, y: undefined })
+  // Without a position nothing changes: the size only, with no x/y keys.
+  const plain = popoutWindowBounds(opener, broken, { width: 680, height: 760 })
+  assert.deepEqual(plain, { width: 680, height: 760 })
+  assert.equal('x' in plain, false)
 })
 
 test('setWindowOpenHandler carries the cascade position into framed and plain pop-outs, and ignores invalid or half positions', () => {
@@ -613,11 +642,15 @@ test('setWindowOpenHandler carries the cascade position into framed and plain po
 
     // Invalid values, or only one of the two, centre as before.
     for (const position of [
-      'left=232', 'top=152', 'left=1e3,top=5', 'left=+5,top=5', 'left=1.5,top=5', 'left=abc,top=5',
+      'left=232', 'top=152', 'left=1e3,top=5', 'left=1.5,top=5', 'left=abc,top=5', 'left=+-5,top=5',
       'left=,top=5', 'left=5,top=-', 'left=99999999999999999999,top=5', 'left=5px,top=5', 'left=5=6,top=5',
+      // Beyond the 32-bit range Electron converts screen points to.
+      'left=3000000000,top=100', 'left=100,top=-2147483649',
     ]) {
       assert.deepEqual(place(`popup,width=680,height=760,${position}`), { x: 620, y: 140, width: 680, height: 760 }, position)
     }
+    // An explicit sign is a plain integer too.
+    assert.deepEqual(place('popup,width=680,height=760,left=+652,top=+172'), { x: 652, y: 172, width: 680, height: 760 })
     // A position with no size keeps the default size.
     assert.deepEqual(place('left=232,top=152'), { x: 232, y: 152, width: 1100, height: 700 })
 
