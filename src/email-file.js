@@ -205,9 +205,7 @@ async function parseEmailFile(filePath) {
   // .eml parsing
   let parsed
   try {
-    // Inline every image an accepted file can hold: base64 data URLs are at most 4/3 of the file
-    // (binary parts grow by a third). mailparser's own 20 MiB default is below that.
-    parsed = await simpleParser(buffer, { maxInlinedImagesSize: 4 * Math.ceil(MAX_EMAIL_BYTES / 3) })
+    parsed = await simpleParser(buffer)
   } catch {
     throw new Error(
       'This email file could not be parsed. It may be malformed or use an unsupported format.',
