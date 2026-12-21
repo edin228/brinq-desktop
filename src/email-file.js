@@ -205,7 +205,8 @@ async function parseEmailFile(filePath) {
   // .eml parsing
   let parsed
   try {
-    parsed = await simpleParser(buffer)
+    // Inline every image an accepted file can hold; mailparser's own 20 MiB cap is below our file limit.
+    parsed = await simpleParser(buffer, { maxInlinedImagesSize: MAX_EMAIL_BYTES })
   } catch {
     throw new Error(
       'This email file could not be parsed. It may be malformed or use an unsupported format.',
