@@ -125,22 +125,26 @@ test('a legacyDN that ends in an address-shaped segment is still not an SMTP add
   assert.deepEqual(m.to, [{ name: 'Test Recipient', address: '' }])
 })
 
-test('inline images an accepted .eml can hold are all shown, past mailparser\'s 20 MiB default', async t => {
+test('inline images an accepted .eml can hold are all shown, even binary parts that grow when inlined', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'brinq-email-file-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
-  const image = (cid, fill) => [
-    '--b', 'Content-Type: image/png', 'Content-Transfer-Encoding: base64', `Content-ID: <${cid}>`,
-    'Content-Disposition: inline', '', Buffer.alloc(8 * 1024 * 1024, fill).toString('base64').replace(/.{76}/g, '$&\r\n'),
-  ].join('\r\n')
-  const eml = [
-    'From: Alex Example <alex@example.com>', 'To: sam@example.org', 'Subject: Two large images',
-    'MIME-Version: 1.0', 'Content-Type: multipart/related; boundary="b"', '',
-    '--b', 'Content-Type: text/html; charset=utf-8', '', '<p><img src="cid:one"><img src="cid:two"></p>',
-    image('one', 1), image('two', 2), '--b--', '',
-  ].join('\r\n')
+  // Two 10 MiB binary parts: a 20 MiB file whose data URLs come to about 26.7 MiB, past both
+  // mailparser's 20 MiB default and the 25 MiB file limit itself.
+  const image = (cid, fill) => Buffer.concat([
+    Buffer.from(['--b', 'Content-Type: image/bmp', 'Content-Transfer-Encoding: binary', `Content-ID: <${cid}>`,
+      'Content-Disposition: inline', '', ''].join('\r\n')),
+    Buffer.alloc(10 * 1024 * 1024, fill),
+    Buffer.from('\r\n'),
+  ])
+  const eml = Buffer.concat([
+    Buffer.from(['From: Alex Example <alex@example.com>', 'To: sam@example.org', 'Subject: Two large images',
+      'MIME-Version: 1.0', 'Content-Type: multipart/related; boundary="b"', '',
+      '--b', 'Content-Type: text/html; charset=utf-8', '', '<p><img src="cid:one"><img src="cid:two"></p>', ''].join('\r\n')),
+    image('one', 1), image('two', 2), Buffer.from('--b--\r\n'),
+  ])
   const file = path.join(dir, 'message.eml')
   await fs.writeFile(file, eml)
   const { metadata } = await parseEmailFile(file)
   assert.doesNotMatch(metadata.bodyHtml, /cid:/)
-  assert.equal(metadata.bodyHtml.match(/src="data:image\/png;base64,/g)?.length, 2)
+  assert.equal(metadata.bodyHtml.match(/src="data:image\/bmp;base64,/g)?.length, 2)
 })
