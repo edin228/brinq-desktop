@@ -13,11 +13,11 @@ const SOURCE = { kind: 'ams360-document', clientId: 'client', documentId: 'docum
 const PDF = Buffer.from('%PDF-1.7\nfixture bytes\n%%EOF')
 function pdf(extra = {}) { return new Response(PDF, { headers: { 'content-type': 'application/pdf', ...extra } }) }
 
-async function fixture(t, overrides = {}) {
+async function fixture(t, { targetName = 'saved.pdf', ...overrides } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brinq-action-test-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const tempDir = path.join(root, 'private')
-  const target = path.join(root, 'saved.pdf')
+  const target = path.join(root, targetName)
   const requests = [], opens = [], emailOpens = [], marks = [], retained = [], logs = []
   let fetcher = () => pdf()
   const security = createWindowSecurity({ baseUrl: BASE, preloadPath: '/preload', openExternal() {} })
@@ -343,6 +343,8 @@ test('Save As stages beside the chosen target, then replaces it without opening'
   assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
 })
 
+const NO_MARK = { platform: 'win32', markOrigin: async () => { throw new Error('no streams') } }
+const NOT_SAVED = 'Brinq couldn’t mark this file as coming from the internet, so it wasn’t saved. Choose a folder on this computer.'
 // The viewer's own handler from main.js, with the real file owner behind it.
 async function viewerSave(t, overrides) {
   const f = await fixture(t, overrides)
@@ -372,16 +374,44 @@ test('Save As on an attachment in the email viewer marks it as from the internet
 })
 
 test('an attachment that cannot be marked, or whose window is gone, leaves the existing file as it was', async t => {
-  const unmarked = await viewerSave(t, { platform: 'win32', markOrigin: async () => { throw new Error('no streams') } })
+  const unmarked = await viewerSave(t, { ...NO_MARK, targetName: 'saved.xlsm' })
   const refused = await unmarked.saveAttachment()
   assert.equal(refused.ok, false)
   assert.equal(refused.canceled, false)
-  assert.equal(refused.error, 'OS security protection could not be applied. Try Save As on a supported disk.')
+  assert.equal(refused.error, NOT_SAVED)
   const gone = await viewerSave(t, { markOrigin: async () => { gone.leave(); return true } })
   assert.equal((await gone.saveAttachment()).canceled, true)
   for (const f of [unmarked, gone]) {
     assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
-    assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+    assert.deepEqual(await fs.readdir(f.root), [path.basename(f.target)])
+  }
+})
+
+test('without the mark, every Save As keeps passive files and refuses the rest, by the name the person chose', async t => {
+  // The viewer's attachment is quote.xlsm and the other file is a PDF: neither name counts.
+  for (const [targetName, kept] of [['saved.pdf', true], ['photo.PNG', true], ['notes.txt', true], ['call.mp3', true],
+    ['saved.xlsm', false], ['saved.docx', false], ['saved.csv', false], ['mail.eml', false], ['mail.msg', false],
+    ['setup.exe', false], ['saved.unknown', false], ['saved', false], ['saved.pdf.', false]]) {
+    const f = await viewerSave(t, { ...NO_MARK, targetName })
+    for (const save of [f.saveAttachment, () => f.save()]) {
+      await fs.writeFile(f.target, 'original')
+      const outcome = await save()
+      assert.equal(outcome.ok, kept, targetName)
+      assert.equal(outcome.error, kept ? undefined : NOT_SAVED)
+      assert.deepEqual(await fs.readFile(f.target), kept ? PDF : Buffer.from('original'))
+      assert.deepEqual(await fs.readdir(f.root), [targetName])
+    }
+  }
+})
+
+test('Open and View stay strict without the mark, whatever the type', async t => {
+  for (const [mode, item] of [['open', { name: 'a.pdf', mime: 'application/pdf' }],
+    ['open', { name: 'a.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }], ['view', EMAIL_CASES[0]]]) {
+    const f = await fixture(t, NO_MARK)
+    f.fetchWith(() => new Response(PDF, { headers: { 'content-type': item.mime, 'content-disposition': `attachment; filename="${item.name}"` } }))
+    const outcome = await f[mode]()
+    assert.equal(outcome.error, 'OS security protection could not be applied. Try Save As on a supported disk.')
+    assert.deepEqual([f.opens, f.emailOpens, await f.tempFiles()], [[], [], []])
   }
 })
 
@@ -581,7 +611,7 @@ test('cancellation immediately before native open or save replacement prevents e
 
 test('OS protection or native launch failures clean failed Open files and preserve save targets', async t => {
   for (const mode of ['open', 'save']) {
-    const f = await fixture(t, { platform: 'win32', markOrigin: async () => { throw new Error('secret OS path') } })
+    const f = await fixture(t, { targetName: 'saved.xlsm', platform: 'win32', markOrigin: async () => { throw new Error('secret OS path') } })
     await fs.writeFile(f.target, 'original')
     assert.equal((await f[mode]()).code, 'protection')
     assert.equal(await fs.readFile(f.target, 'utf8'), 'original')

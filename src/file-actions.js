@@ -38,9 +38,15 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
   const active = new Map()
   const origin = new URL(baseUrl).origin
 
-  async function protect(file, filename) {
-    try { if (await markOrigin(file, origin) || !requiresInternetOriginProtection(filename, platform)) return } catch { /* Refused below. */ }
-    fail('protection', 'OS security protection could not be applied. Try Save As on a supported disk.')
+  // `saving`: a disk that can't hold the mark (FAT32, exFAT, some network drives) still gets passive files
+  // (PDF, pictures, text, audio). `filename` is then the name the person chose: its ending decides what opens it.
+  async function protect(file, filename, saving = false) {
+    const needed = requiresInternetOriginProtection(filename, platform)
+    try { if (await markOrigin(file, origin) || !needed) return } catch {
+      if (saving && !needed && isSafeOpenFilename(filename) && !isEmailFilename(filename)) return
+    }
+    fail('protection', saving ? 'Brinq couldn’t mark this file as coming from the internet, so it wasn’t saved. Choose a folder on this computer.'
+      : 'OS security protection could not be applied. Try Save As on a supported disk.')
   }
 
   // An attachment inside an email shown in the viewer: the same rule as `save`, without a download.
@@ -48,7 +54,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
     const stagingPath = stagingBeside(target)
     try {
       await fs.promises.writeFile(stagingPath, content, { flag: 'wx', mode: 0o600 })
-      await protect(stagingPath, target)
+      await protect(stagingPath, target, true)
       if (!stillAuthorized()) canceled()
       await fs.promises.rename(stagingPath, target)
       return { ok: true, code: 'ok', canceled: false, unsafe: false }
@@ -207,7 +213,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       const text = prefix.toString('utf8').trimStart()
       if (!resolved.storageLink && (!info.attachment || !activeMime) && /^(?:<!doctype\s+html|<html\b|<body\b|\{\s*"(?:error|detail)"\s*:)/i.test(text)) fail('session', 'The server returned an error instead of a file. Sign in and try again.')
       if (local && /^(?:<!doctype\s+html|<html\b|<body\b|\{\s*"(?:error|detail)"\s*:)/i.test(text)) fail('unsupported', 'The downloaded content cannot be opened directly. Use Save As to save this file.')
-      await timed('protect', () => protect(stagingPath, info.filename))
+      await timed('protect', () => local ? protect(stagingPath, info.filename) : protect(stagingPath, target, true))
       // Classic Outlook asks "save changes?" when it closes a writable .msg it
       // opened from disk; a read-only copy opens, forwards and closes without
       // it (USER check, Windows with classic Outlook, 2026-11-06). Best effort,
