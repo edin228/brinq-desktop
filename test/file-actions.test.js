@@ -345,31 +345,36 @@ test('Save As stages beside the chosen target, then replaces it without opening'
 
 const NO_MARK = { platform: 'win32', markOrigin: async () => { throw new Error('no streams') } }
 const NOT_SAVED = 'Brinq couldn’t mark this file as coming from the internet, so it wasn’t saved. Choose a folder on this computer.'
-// The viewer's own handler from main.js, with the real file owner behind it.
+// The viewer's own two handlers from main.js, with the real file owner behind them.
 async function viewerSave(t, overrides) {
   const f = await fixture(t, overrides)
   const source = require('node:fs').readFileSync(require.resolve('../src/main'), 'utf8')
   const start = source.indexOf("ipcMain.handle(\n  'save-file-attachment'")
-  let handler, authorized = true
-  require('node:vm').runInNewContext(source.slice(start, source.indexOf('const BRINQ_TEMP_DIR')), {
-    ipcMain: { handle: (_channel, fn) => { handler = fn } }, fs: { promises: fs }, fileActions: f.actions,
+  const handlers = {}, files = require('../src/attachment-files')
+  let authorized = true
+  require('node:vm').runInNewContext(source.slice(start, source.indexOf('// Authenticated remote files share one')), {
+    ipcMain: { handle: (channel, fn) => { handlers[channel] = fn } }, fs: { promises: fs }, fileActions: f.actions,
+    ...files, path, randomUUID, BASE_ORIGIN: BASE, app: { getPath: () => f.tempDir }, require: () => ({ retryUnlink() {} }),
+    markFileAsInternetOrigin: overrides?.markOrigin, requiresInternetOriginProtection: () => true,
     windowSecurity: { captureSender: () => () => authorized }, validateFileViewerSender: () => true,
-    fileViewerStore: new Map([['viewer', { rawAttachments: [{ filename: 'quote.xlsm', content: PDF }] }]]),
+    fileViewerStore: new Map([['viewer', { rawAttachments: [{ filename: 'quote.xlsm', content: PDF }, { filename: 'prices.xlsx', content: PDF }] }]]),
     BrowserWindow: { fromWebContents: () => ({ isDestroyed: () => false }) }, sanitizeDownloadName: name => name,
     dialog: { showSaveDialog: async () => ({ canceled: false, filePath: f.target }) },
   })
   await fs.writeFile(f.target, 'original')
-  return { ...f, saveAttachment: () => handler({}, 'viewer', 0), leave() { authorized = false } }
+  return { ...f, saveAttachment: () => handlers['save-file-attachment']({}, 'viewer', 0),
+    openAttachment: () => handlers['open-file-attachment']({}, 'viewer', 1), leave() { authorized = false } }
 }
 
 test('Save As on an attachment in the email viewer marks it as from the internet before it replaces the target', async t => {
-  const f = await viewerSave(t)
+  const seen = []
+  const f = await viewerSave(t, { markOrigin: async (file, origin) => {
+    seen.push([path.dirname(file), path.extname(file), origin, await fs.readFile(file), await fs.readFile(f.target, 'utf8')])
+    return true
+  } })
   assert.equal((await f.saveAttachment()).ok, true)
+  assert.deepEqual(seen, [[f.root, '.partial', BASE, PDF, 'original']])
   assert.deepEqual(await fs.readFile(f.target), PDF)
-  assert.equal(f.marks.length, 1)
-  assert.equal(path.dirname(f.marks[0][0]), f.root)
-  assert.match(f.marks[0][0], /\.partial$/)
-  assert.equal(f.marks[0][1], BASE)
   assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
 })
 
@@ -385,6 +390,20 @@ test('an attachment that cannot be marked, or whose window is gone, leaves the e
     assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
     assert.deepEqual(await fs.readdir(f.root), [path.basename(f.target)])
   }
+})
+
+test('a viewer closed while its save window was open writes nothing', async t => {
+  const f = await viewerSave(t)
+  f.leave()
+  assert.equal((await f.saveAttachment()).canceled, true)
+  assert.deepEqual(f.marks, [])
+  assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+  assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+})
+
+test("the viewer's own Open says the same as Open in Brinq when an Office file can't be marked", async t => {
+  const f = await viewerSave(t, NO_MARK)
+  assert.equal((await f.openAttachment()).error, 'Brinq couldn’t open this file safely. Use Save As and choose a folder on this computer.')
 })
 
 test('without the mark, every Save As keeps passive files and refuses the rest, by the name the person chose', async t => {

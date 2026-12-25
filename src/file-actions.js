@@ -53,6 +53,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
   async function saveAttachment(target, content, stillAuthorized) {
     const stagingPath = stagingBeside(target)
     try {
+      if (!stillAuthorized()) canceled()
       await fs.promises.writeFile(stagingPath, content, { flag: 'wx', mode: 0o600 })
       await protect(stagingPath, target, true)
       if (!stillAuthorized()) canceled()

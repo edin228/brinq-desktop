@@ -361,7 +361,7 @@ ipcMain.handle(
           return {
             ok: false,
             unsafe: true,
-            error: 'Could not apply OS security protections. Use "Save As" instead.',
+            error: 'Brinq couldn’t open this file safely. Use Save As and choose a folder on this computer.',
           }
         }
         console.warn('Could not mark attachment as Internet-originated:', err)
