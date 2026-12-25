@@ -38,6 +38,26 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
   const active = new Map()
   const origin = new URL(baseUrl).origin
 
+  async function protect(file, filename) {
+    try { if (await markOrigin(file, origin) || !requiresInternetOriginProtection(filename, platform)) return } catch { /* Refused below. */ }
+    fail('protection', 'OS security protection could not be applied. Try Save As on a supported disk.')
+  }
+
+  // An attachment inside an email shown in the viewer: the same rule as `save`, without a download.
+  async function saveAttachment(target, content, stillAuthorized) {
+    const stagingPath = stagingBeside(target)
+    try {
+      await fs.promises.writeFile(stagingPath, content, { flag: 'wx', mode: 0o600 })
+      await protect(stagingPath, target)
+      if (!stillAuthorized()) canceled()
+      await fs.promises.rename(stagingPath, target)
+      return { ok: true, code: 'ok', canceled: false, unsafe: false }
+    } catch (error) {
+      try { await fs.promises.rm(stagingPath, { force: true }) } catch { return cleanupFailure() }
+      return failure(error)
+    }
+  }
+
   function cancel(event, operationId) {
     if (!security.validateSender(event)) return false
     const operation = active.get(event.sender)
@@ -158,7 +178,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
         check()
         if (selection.canceled || !selection.filePath) canceled()
         target = selection.filePath
-        stagingPath = path.join(path.dirname(target), `.brinq-${randomUUID()}.partial`)
+        stagingPath = stagingBeside(target)
       } else {
         await ensurePrivateDirectory(tempDir)
         check()
@@ -187,10 +207,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       const text = prefix.toString('utf8').trimStart()
       if (!resolved.storageLink && (!info.attachment || !activeMime) && /^(?:<!doctype\s+html|<html\b|<body\b|\{\s*"(?:error|detail)"\s*:)/i.test(text)) fail('session', 'The server returned an error instead of a file. Sign in and try again.')
       if (local && /^(?:<!doctype\s+html|<html\b|<body\b|\{\s*"(?:error|detail)"\s*:)/i.test(text)) fail('unsupported', 'The downloaded content cannot be opened directly. Use Save As to save this file.')
-      try {
-        const marked = await timed('protect', () => markOrigin(stagingPath, origin))
-        if (!marked && requiresInternetOriginProtection(info.filename, platform)) fail('protection', 'OS security protection could not be applied. Try Save As on a supported disk.')
-      } catch { fail('protection', 'OS security protection could not be applied. Try Save As on a supported disk.') }
+      await timed('protect', () => protect(stagingPath, info.filename))
       // Classic Outlook asks "save changes?" when it closes a writable .msg it
       // opened from disk; a read-only copy opens, forwards and closes without
       // it (USER check, Windows with classic Outlook, 2026-11-06). Best effort,
@@ -240,9 +257,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       return { ok: true, code: 'ok', canceled: false, unsafe: false }
     } catch (error) {
       if (signal.aborted || !stillAuthorized()) return result('canceled', 'File operation canceled.')
-      if (error instanceof FileFailure) return result(error.code, error.message, error.extra)
-      if (['EACCES', 'EPERM', 'EROFS'].includes(error?.code)) return result('permission', 'The file could not be written. Choose a writable folder and try again.')
-      return result('network', 'The file could not be downloaded or saved. Check your connection and available disk space, then try again.')
+      return failure(error)
     } finally {
       await cancelBody(response)
       let cleanupFailed = false
@@ -254,13 +269,14 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       event.sender.removeListener('destroyed', abort)
       event.sender.removeListener('did-start-navigation', navigate)
       active.delete(event.sender)
-      if (cleanupFailed) return result('cleanup', 'The incomplete local copy could not be removed. Close applications using this file and try again.')
+      if (cleanupFailed) return cleanupFailure()
     }
   }
   return {
     open: (event, source, id) => perform(event, source, id, 'open'),
     view: (event, source, id) => perform(event, source, id, 'view'),
     save: (event, source, id) => perform(event, source, id, 'save'),
+    saveAttachment,
     cancel,
   }
 }
@@ -294,6 +310,17 @@ function rateLimitMessage(body) {
 
 function result(code, error, extra = {}) {
   return { ok: false, code, error, canceled: code === 'canceled', unsafe: code === 'unsupported', ...extra }
+}
+function failure(error) {
+  if (error instanceof FileFailure) return result(error.code, error.message, error.extra)
+  if (['EACCES', 'EPERM', 'EROFS'].includes(error?.code)) return result('permission', 'The file could not be written. Choose a writable folder and try again.')
+  return result('network', 'The file could not be downloaded or saved. Check your connection and available disk space, then try again.')
+}
+function cleanupFailure() {
+  return result('cleanup', 'The incomplete local copy could not be removed. Close applications using this file and try again.')
+}
+function stagingBeside(target) {
+  return path.join(path.dirname(target), `.brinq-${randomUUID()}.partial`)
 }
 function limitMessage(limitBytes, observedBytes) {
   return `This file is ${observedBytes.toLocaleString('en-US')} bytes and exceeds the ${limitBytes / (1024 * 1024)} MiB (${limitBytes.toLocaleString('en-US')} byte) Open limit. Use Save As to save this file.`

@@ -277,19 +277,7 @@ ipcMain.handle(
       return { ok: false, canceled: true }
     }
 
-    try {
-      if (!stillAuthorized()) {
-        return { ok: false, canceled: true, error: 'Window navigated or closed.' }
-      }
-      await fs.promises.writeFile(savePath, att.content)
-      return { ok: true, canceled: false }
-    } catch (err) {
-      return {
-        ok: false,
-        canceled: false,
-        error: err?.message || 'Failed to save attachment.',
-      }
-    }
+    return fileActions.saveAttachment(savePath, att.content, stillAuthorized)
   },
 )
 

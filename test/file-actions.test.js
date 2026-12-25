@@ -343,6 +343,48 @@ test('Save As stages beside the chosen target, then replaces it without opening'
   assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
 })
 
+// The viewer's own handler from main.js, with the real file owner behind it.
+async function viewerSave(t, overrides) {
+  const f = await fixture(t, overrides)
+  const source = require('node:fs').readFileSync(require.resolve('../src/main'), 'utf8')
+  const start = source.indexOf("ipcMain.handle(\n  'save-file-attachment'")
+  let handler, authorized = true
+  require('node:vm').runInNewContext(source.slice(start, source.indexOf('const BRINQ_TEMP_DIR')), {
+    ipcMain: { handle: (_channel, fn) => { handler = fn } }, fs: { promises: fs }, fileActions: f.actions,
+    windowSecurity: { captureSender: () => () => authorized }, validateFileViewerSender: () => true,
+    fileViewerStore: new Map([['viewer', { rawAttachments: [{ filename: 'quote.xlsm', content: PDF }] }]]),
+    BrowserWindow: { fromWebContents: () => ({ isDestroyed: () => false }) }, sanitizeDownloadName: name => name,
+    dialog: { showSaveDialog: async () => ({ canceled: false, filePath: f.target }) },
+  })
+  await fs.writeFile(f.target, 'original')
+  return { ...f, saveAttachment: () => handler({}, 'viewer', 0), leave() { authorized = false } }
+}
+
+test('Save As on an attachment in the email viewer marks it as from the internet before it replaces the target', async t => {
+  const f = await viewerSave(t)
+  assert.equal((await f.saveAttachment()).ok, true)
+  assert.deepEqual(await fs.readFile(f.target), PDF)
+  assert.equal(f.marks.length, 1)
+  assert.equal(path.dirname(f.marks[0][0]), f.root)
+  assert.match(f.marks[0][0], /\.partial$/)
+  assert.equal(f.marks[0][1], BASE)
+  assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+})
+
+test('an attachment that cannot be marked, or whose window is gone, leaves the existing file as it was', async t => {
+  const unmarked = await viewerSave(t, { platform: 'win32', markOrigin: async () => { throw new Error('no streams') } })
+  const refused = await unmarked.saveAttachment()
+  assert.equal(refused.ok, false)
+  assert.equal(refused.canceled, false)
+  assert.equal(refused.error, 'OS security protection could not be applied. Try Save As on a supported disk.')
+  const gone = await viewerSave(t, { markOrigin: async () => { gone.leave(); return true } })
+  assert.equal((await gone.saveAttachment()).canceled, true)
+  for (const f of [unmarked, gone]) {
+    assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+    assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+  }
+})
+
 test('fresh Brinq storage links are resolved on each action and fetched only through the local proxy', async t => {
   const f = await fixture(t)
   let link = 0
