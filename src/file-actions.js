@@ -46,7 +46,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       if (saving && !needed && isSafeOpenFilename(filename) && !isEmailFilename(filename)) return
     }
     fail('protection', saving ? 'Brinq couldn’t mark this file as coming from the internet, so it wasn’t saved. Choose a folder on this computer.'
-      : 'OS security protection could not be applied. Try Save As on a supported disk.')
+      : 'Brinq couldn’t open this file safely. Use Save As and choose a folder on this computer.')
   }
 
   // An attachment inside an email shown in the viewer: the same rule as `save`, without a download.

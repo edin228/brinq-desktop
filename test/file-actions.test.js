@@ -410,7 +410,7 @@ test('Open and View stay strict without the mark, whatever the type', async t =>
     const f = await fixture(t, NO_MARK)
     f.fetchWith(() => new Response(PDF, { headers: { 'content-type': item.mime, 'content-disposition': `attachment; filename="${item.name}"` } }))
     const outcome = await f[mode]()
-    assert.equal(outcome.error, 'OS security protection could not be applied. Try Save As on a supported disk.')
+    assert.equal(outcome.error, 'Brinq couldn’t open this file safely. Use Save As and choose a folder on this computer.')
     assert.deepEqual([f.opens, f.emailOpens, await f.tempFiles()], [[], [], []])
   }
 })
