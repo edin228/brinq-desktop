@@ -38,6 +38,36 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
   const active = new Map()
   const origin = new URL(baseUrl).origin
 
+  // `saving`: a disk that can't hold the mark (FAT32, exFAT, some network drives) still gets passive files
+  // (PDF, pictures, text, audio). `filename` is then the name the person chose: its ending decides what opens it.
+  async function protect(file, filename, saving = false) {
+    const needed = requiresInternetOriginProtection(filename, platform)
+    try { if (await markOrigin(file, origin) || !needed) return } catch {
+      if (saving && !needed && isSafeOpenFilename(filename) && !isEmailFilename(filename)) return
+    }
+    fail('protection', saving ? 'Brinq couldn’t mark this file as coming from the internet, so it wasn’t saved. Choose a folder on this computer.'
+      : 'Brinq couldn’t open this file safely. Use Save As and choose a folder on this computer.')
+  }
+
+  // An attachment inside an email shown in the viewer: the same rule as `save`, without a download.
+  async function saveAttachment(target, content, stillAuthorized) {
+    const stagingPath = stagingBeside(target)
+    let created = false
+    try {
+      if (!stillAuthorized()) canceled()
+      const handle = await fs.promises.open(stagingPath, 'wx', 0o600)
+      created = true
+      try { await handle.writeFile(content) } finally { await handle.close() }
+      await protect(stagingPath, target, true)
+      if (!stillAuthorized()) canceled()
+      await fs.promises.rename(stagingPath, target)
+      return { ok: true, code: 'ok', canceled: false, unsafe: false }
+    } catch (error) {
+      try { if (created) await fs.promises.rm(stagingPath, { force: true }) } catch { return cleanupFailure() }
+      return failure(error)
+    }
+  }
+
   function cancel(event, operationId) {
     if (!security.validateSender(event)) return false
     const operation = active.get(event.sender)
@@ -90,15 +120,13 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       if (!value.ok) {
         if (value.status === 401) fail('session', 'Your session expired. Sign in and try again.')
         if (value.status === 403) fail('permission', 'You no longer have access to this file. Refresh the page or contact your administrator.')
-        if (value.status === 404) fail('not-found', 'This file is no longer available. Refresh the page and try again.')
-        if (value.status === 429) {
-          let body = null
-          if ((value.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
-            try { body = JSON.parse((await readResponseWithLimit(value, MAX_METADATA_BYTES)).toString('utf8')) } catch { body = null }
-          }
+        let body = null
+        if ((value.status === 429 || (value.status === 404 && source.kind === 'ams360-document')) && (value.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
+          try { body = JSON.parse((await readResponseWithLimit(value, MAX_METADATA_BYTES)).toString('utf8')) } catch { body = null }
           check()
-          fail('rate-limit', rateLimitMessage(body))
         }
+        if (value.status === 404) fail('not-found', documentMissMessage(body) || 'This file is no longer available. Refresh the page and try again.')
+        if (value.status === 429) fail('rate-limit', rateLimitMessage(body))
         // The stored SMS owner enforces the existing 25 MiB upload/download cap.
         if (source.kind === 'sms-attachment' && value.status === 413) fail('provider', 'SMS attachment exceeds the 25 MiB (26,214,400 byte) download limit. Ask the sender for a smaller file or download it in RingCentral.', { limitBytes: 25 * 1024 * 1024 })
         if (source.kind === 'sms-attachment' && value.status === 503) fail('provider', 'The SMS attachment storage is unavailable. Try again later.')
@@ -158,7 +186,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
         check()
         if (selection.canceled || !selection.filePath) canceled()
         target = selection.filePath
-        stagingPath = path.join(path.dirname(target), `.brinq-${randomUUID()}.partial`)
+        stagingPath = stagingBeside(target)
       } else {
         await ensurePrivateDirectory(tempDir)
         check()
@@ -187,10 +215,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       const text = prefix.toString('utf8').trimStart()
       if (!resolved.storageLink && (!info.attachment || !activeMime) && /^(?:<!doctype\s+html|<html\b|<body\b|\{\s*"(?:error|detail)"\s*:)/i.test(text)) fail('session', 'The server returned an error instead of a file. Sign in and try again.')
       if (local && /^(?:<!doctype\s+html|<html\b|<body\b|\{\s*"(?:error|detail)"\s*:)/i.test(text)) fail('unsupported', 'The downloaded content cannot be opened directly. Use Save As to save this file.')
-      try {
-        const marked = await timed('protect', () => markOrigin(stagingPath, origin))
-        if (!marked && requiresInternetOriginProtection(info.filename, platform)) fail('protection', 'OS security protection could not be applied. Try Save As on a supported disk.')
-      } catch { fail('protection', 'OS security protection could not be applied. Try Save As on a supported disk.') }
+      await timed('protect', () => local ? protect(stagingPath, info.filename) : protect(stagingPath, target, true))
       // Classic Outlook asks "save changes?" when it closes a writable .msg it
       // opened from disk; a read-only copy opens, forwards and closes without
       // it (USER check, Windows with classic Outlook, 2026-11-06). Best effort,
@@ -240,9 +265,7 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       return { ok: true, code: 'ok', canceled: false, unsafe: false }
     } catch (error) {
       if (signal.aborted || !stillAuthorized()) return result('canceled', 'File operation canceled.')
-      if (error instanceof FileFailure) return result(error.code, error.message, error.extra)
-      if (['EACCES', 'EPERM', 'EROFS'].includes(error?.code)) return result('permission', 'The file could not be written. Choose a writable folder and try again.')
-      return result('network', 'The file could not be downloaded or saved. Check your connection and available disk space, then try again.')
+      return failure(error)
     } finally {
       await cancelBody(response)
       let cleanupFailed = false
@@ -254,13 +277,14 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       event.sender.removeListener('destroyed', abort)
       event.sender.removeListener('did-start-navigation', navigate)
       active.delete(event.sender)
-      if (cleanupFailed) return result('cleanup', 'The incomplete local copy could not be removed. Close applications using this file and try again.')
+      if (cleanupFailed) return cleanupFailure()
     }
   }
   return {
     open: (event, source, id) => perform(event, source, id, 'open'),
     view: (event, source, id) => perform(event, source, id, 'view'),
     save: (event, source, id) => perform(event, source, id, 'save'),
+    saveAttachment,
     cancel,
   }
 }
@@ -292,8 +316,27 @@ function rateLimitMessage(body) {
   return `${limit ? `Download limit reached (${limit}).` : 'Download limit reached.'} Try again in ${wait}.`
 }
 
+// An AMS360 document that wasn't found: the server says whether it is gone, lies beyond the documents it can search, or
+// couldn't be looked for to the end, and what to do (`DocumentSearch.miss_message`). Only those sentences are shown, no other
+// detail (brinq-mono #1913).
+function documentMissMessage(body) {
+  const detail = body?.detail
+  return typeof detail === 'string' && /^We couldn't [\x20-\x7e]{1,280}$/.test(detail) ? detail : null
+}
+
 function result(code, error, extra = {}) {
   return { ok: false, code, error, canceled: code === 'canceled', unsafe: code === 'unsupported', ...extra }
+}
+function failure(error) {
+  if (error instanceof FileFailure) return result(error.code, error.message, error.extra)
+  if (['EACCES', 'EPERM', 'EROFS'].includes(error?.code)) return result('permission', 'The file could not be written. Choose a writable folder and try again.')
+  return result('network', 'The file could not be downloaded or saved. Check your connection and available disk space, then try again.')
+}
+function cleanupFailure() {
+  return result('cleanup', 'The incomplete local copy could not be removed. Close applications using this file and try again.')
+}
+function stagingBeside(target) {
+  return path.join(path.dirname(target), `.brinq-${randomUUID()}.partial`)
 }
 function limitMessage(limitBytes, observedBytes) {
   return `This file is ${observedBytes.toLocaleString('en-US')} bytes and exceeds the ${limitBytes / (1024 * 1024)} MiB (${limitBytes.toLocaleString('en-US')} byte) Open limit. Use Save As to save this file.`

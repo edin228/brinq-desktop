@@ -13,11 +13,11 @@ const SOURCE = { kind: 'ams360-document', clientId: 'client', documentId: 'docum
 const PDF = Buffer.from('%PDF-1.7\nfixture bytes\n%%EOF')
 function pdf(extra = {}) { return new Response(PDF, { headers: { 'content-type': 'application/pdf', ...extra } }) }
 
-async function fixture(t, overrides = {}) {
+async function fixture(t, { targetName = 'saved.pdf', ...overrides } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brinq-action-test-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const tempDir = path.join(root, 'private')
-  const target = path.join(root, 'saved.pdf')
+  const target = path.join(root, targetName)
   const requests = [], opens = [], emailOpens = [], marks = [], retained = [], logs = []
   let fetcher = () => pdf()
   const security = createWindowSecurity({ baseUrl: BASE, preloadPath: '/preload', openExternal() {} })
@@ -160,6 +160,46 @@ test('a rate-limited download explains the limit and when to retry', async t => 
   f.fetchWith(() => new Response('busy', { status: 429 }))
   assert.equal((await f.open()).error, 'Download limit reached. Try again shortly.')
   assert.deepEqual(f.opens, [])
+})
+
+test('an AMS360 document that cannot be found says why and what to do, in the server\'s words (#1913)', async t => {
+  const source = { kind: 'ams360-document', clientId: '42', documentId: 'doc', filename: 'policy.pdf' }
+  const gone = 'This file is no longer available. Refresh the page and try again.'
+  const told = [
+    'We couldn\'t find this document in the newest 1,000 AMS360 documents for this client. Open it in AMS360 instead.',
+    'We couldn\'t find this document in AMS360 for this client. It may have been moved or deleted. Reload Files to see the current list.',
+    'We couldn\'t finish checking this client\'s AMS360 documents. Reload Files and try again, or open the document in AMS360 instead.',
+  ]
+  const f = await fixture(t)
+  const answer = (body, init) => f.fetchWith(() => Response.json(body, { status: 404, ...init }))
+  for (const detail of told) {
+    answer({ detail })
+    const result = await f.open(source)
+    assert.deepEqual([result.code, result.error], ['not-found', detail])
+  }
+  // Anything else the server says stays out of the message, and other files keep their words.
+  for (const body of [{ detail: 'Client not found' }, { detail: `We couldn't ${'x'.repeat(400)}` }, { detail: 'We couldn\'t find it.\nTraceback' }, { detail: { a: 1 } }, null]) {
+    answer(body)
+    assert.equal((await f.open(source)).error, gone)
+  }
+  f.fetchWith(() => new Response(told[0], { status: 404 }))
+  assert.equal((await f.open(source)).error, gone)
+  answer({ detail: told[0] })
+  for (const other of [{ kind: 'ams360-attachment', clientId: '42', uid: 'att' }, { kind: 'brinq-file', uid: 'file' }]) assert.equal((await f.open(other)).error, gone)
+  f.fetchWith(() => new Response('{"detail": "We couldn', { status: 404, headers: { 'content-type': 'application/json' } }))
+  assert.equal((await f.open(source)).error, gone)
+  assert.deepEqual(f.opens, [])
+})
+
+test('a removed file of another kind is said at once, also when the answer never ends', { timeout: 5000 }, async t => {
+  const f = await fixture(t)
+  const endless = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"detail": "We couldn\'t find it.')) } }),
+    { status: 404, headers: { 'content-type': 'application/json' } })
+  const link = () => Response.json({ url: 'https://sfo2.digitaloceanspaces.com/brinq/document?signature=1' })
+  for (const answer of [endless, url => url.includes('/api/files/') ? link() : endless()]) {
+    f.fetchWith(answer)
+    assert.equal((await f.open({ kind: 'brinq-file', uid: 'file' })).error, 'This file is no longer available. Refresh the page and try again.')
+  }
 })
 
 test('View in Brinq refuses non-email files without opening anything', async t => {
@@ -341,6 +381,129 @@ test('Save As stages beside the chosen target, then replaces it without opening'
   assert.equal(path.dirname(f.marks[0][0]), path.dirname(f.target))
   assert.match(f.marks[0][0], /\.partial$/)
   assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+})
+
+const NO_MARK = { platform: 'win32', markOrigin: async () => { throw new Error('no streams') } }
+const NOT_SAVED = 'Brinq couldn’t mark this file as coming from the internet, so it wasn’t saved. Choose a folder on this computer.'
+// The viewer's own two handlers from main.js, with the real file owner behind them.
+async function viewerSave(t, overrides) {
+  const f = await fixture(t, overrides)
+  const source = require('node:fs').readFileSync(require.resolve('../src/main'), 'utf8').replaceAll('\r\n', '\n') // Windows checks it out with its own line ends
+  const start = source.indexOf("ipcMain.handle(\n  'save-file-attachment'")
+  const handlers = {}, files = require('../src/attachment-files')
+  let authorized = true, whileChoosing = () => {}
+  require('node:vm').runInNewContext(source.slice(start, source.indexOf('// Authenticated remote files share one')), {
+    ipcMain: { handle: (channel, fn) => { handlers[channel] = fn } }, fs: { promises: fs }, fileActions: f.actions,
+    ...files, path, randomUUID, BASE_ORIGIN: BASE, app: { getPath: () => f.tempDir }, require: () => ({ retryUnlink() {} }),
+    markFileAsInternetOrigin: overrides?.markOrigin, requiresInternetOriginProtection: () => true,
+    windowSecurity: { captureSender: () => () => authorized }, validateFileViewerSender: () => true,
+    fileViewerStore: new Map([['viewer', { rawAttachments: [{ filename: 'quote.xlsm', content: PDF }, { filename: 'prices.xlsx', content: PDF }] }]]),
+    BrowserWindow: { fromWebContents: () => ({ isDestroyed: () => false }) }, sanitizeDownloadName: name => name,
+    dialog: { showSaveDialog: async () => { whileChoosing(); return { canceled: false, filePath: f.target } } },
+  })
+  await fs.writeFile(f.target, 'original')
+  return { ...f, saveAttachment: () => handlers['save-file-attachment']({}, 'viewer', 0),
+    openAttachment: () => handlers['open-file-attachment']({}, 'viewer', 1), leave() { authorized = false },
+    leaveWhileChoosing() { whileChoosing = () => { authorized = false } } }
+}
+
+test('Save As on an attachment in the email viewer marks it as from the internet before it replaces the target', async t => {
+  const seen = []
+  const f = await viewerSave(t, { markOrigin: async (file, origin) => {
+    seen.push([path.dirname(file), path.extname(file), origin, await fs.readFile(file), await fs.readFile(f.target, 'utf8')])
+    return true
+  } })
+  assert.equal((await f.saveAttachment()).ok, true)
+  assert.deepEqual(seen, [[f.root, '.partial', BASE, PDF, 'original']])
+  assert.deepEqual(await fs.readFile(f.target), PDF)
+  assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+})
+
+test('an attachment that cannot be marked, or whose window is gone, leaves the existing file as it was', async t => {
+  const unmarked = await viewerSave(t, { ...NO_MARK, targetName: 'saved.xlsm' })
+  const refused = await unmarked.saveAttachment()
+  assert.equal(refused.ok, false)
+  assert.equal(refused.canceled, false)
+  assert.equal(refused.error, NOT_SAVED)
+  const gone = await viewerSave(t, { markOrigin: async () => { gone.leave(); return true } })
+  assert.equal((await gone.saveAttachment()).canceled, true)
+  for (const f of [unmarked, gone]) {
+    assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+    assert.deepEqual(await fs.readdir(f.root), [path.basename(f.target)])
+  }
+})
+
+test('a viewer closed while its save window was open writes nothing', async t => {
+  const f = await viewerSave(t)
+  const touched = ['open', 'writeFile', 'rm'].map(name => t.mock.method(fs, name))
+  f.leaveWhileChoosing()
+  assert.equal((await f.saveAttachment()).canceled, true)
+  assert.deepEqual(touched.map(call => call.mock.callCount()), [0, 0, 0])
+  assert.deepEqual(f.marks, [])
+  assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+  assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+})
+
+test('a helper file that could not be made is not removed: it may be somebody else\'s', async t => {
+  const f = await viewerSave(t)
+  t.mock.method(fs, 'open', async () => { throw Object.assign(new Error('exists'), { code: 'EEXIST' }) })
+  t.mock.method(fs, 'writeFile', async () => { throw Object.assign(new Error('exists'), { code: 'EEXIST' }) })
+  const removed = t.mock.method(fs, 'rm')
+  assert.equal((await f.saveAttachment()).ok, false)
+  assert.equal(removed.mock.callCount(), 0)
+  assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+})
+
+test('a save that fails while writing or closing keeps the old file and removes its helper after the close', async t => {
+  for (const broken of ['writeFile', 'close']) {
+    const f = await viewerSave(t), order = [], open = fs.open, rm = fs.rm
+    const opened = t.mock.method(fs, 'open', async (...args) => {
+      const handle = await open(...args), close = handle.close.bind(handle)
+      const full = () => Object.assign(new Error('no space'), { code: 'ENOSPC' })
+      if (broken === 'writeFile') handle.writeFile = async content => { await handle.write(content.subarray(0, 3)); throw full() }
+      handle.close = async () => { await close(); order.push('close'); if (broken === 'close') throw full() }
+      return handle
+    })
+    const removed = t.mock.method(fs, 'rm', async (...args) => { order.push('rm'); return rm(...args) })
+    const outcome = await f.saveAttachment()
+    opened.mock.restore(); removed.mock.restore()
+    assert.deepEqual([outcome.ok, outcome.canceled, order, f.marks], [false, false, ['close', 'rm'], []], broken)
+    assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+    assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+  }
+})
+
+test("the viewer's own Open says the same as Open in Brinq when an Office file can't be marked", async t => {
+  const f = await viewerSave(t, NO_MARK)
+  assert.equal((await f.openAttachment()).error, 'Brinq couldn’t open this file safely. Use Save As and choose a folder on this computer.')
+})
+
+test('without the mark, every Save As keeps passive files and refuses the rest, by the name the person chose', async t => {
+  // The viewer's attachment is quote.xlsm and the other file is a PDF: neither name counts.
+  for (const [targetName, kept] of [['saved.pdf', true], ['photo.PNG', true], ['notes.txt', true], ['call.mp3', true],
+    ['saved.xlsm', false], ['saved.docx', false], ['saved.csv', false], ['mail.eml', false], ['mail.msg', false],
+    ['setup.exe', false], ['saved.unknown', false], ['saved', false], ['saved.pdf.', false]]) {
+    const f = await viewerSave(t, { ...NO_MARK, targetName })
+    for (const save of [f.saveAttachment, () => f.save()]) {
+      await fs.writeFile(f.target, 'original')
+      const outcome = await save()
+      assert.equal(outcome.ok, kept, targetName)
+      assert.equal(outcome.error, kept ? undefined : NOT_SAVED)
+      assert.deepEqual(await fs.readFile(f.target), kept ? PDF : Buffer.from('original'))
+      assert.deepEqual(await fs.readdir(f.root), [targetName])
+    }
+  }
+})
+
+test('Open and View stay strict without the mark, whatever the type', async t => {
+  for (const [mode, item] of [['open', { name: 'a.pdf', mime: 'application/pdf' }],
+    ['open', { name: 'a.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }], ['view', EMAIL_CASES[0]]]) {
+    const f = await fixture(t, NO_MARK)
+    f.fetchWith(() => new Response(PDF, { headers: { 'content-type': item.mime, 'content-disposition': `attachment; filename="${item.name}"` } }))
+    const outcome = await f[mode]()
+    assert.equal(outcome.error, 'Brinq couldn’t open this file safely. Use Save As and choose a folder on this computer.')
+    assert.deepEqual([f.opens, f.emailOpens, await f.tempFiles()], [[], [], []])
+  }
 })
 
 test('fresh Brinq storage links are resolved on each action and fetched only through the local proxy', async t => {
@@ -539,7 +702,7 @@ test('cancellation immediately before native open or save replacement prevents e
 
 test('OS protection or native launch failures clean failed Open files and preserve save targets', async t => {
   for (const mode of ['open', 'save']) {
-    const f = await fixture(t, { platform: 'win32', markOrigin: async () => { throw new Error('secret OS path') } })
+    const f = await fixture(t, { targetName: 'saved.xlsm', platform: 'win32', markOrigin: async () => { throw new Error('secret OS path') } })
     await fs.writeFile(f.target, 'original')
     assert.equal((await f[mode]()).code, 'protection')
     assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
