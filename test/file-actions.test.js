@@ -162,6 +162,46 @@ test('a rate-limited download explains the limit and when to retry', async t => 
   assert.deepEqual(f.opens, [])
 })
 
+test('an AMS360 document that cannot be found says why and what to do, in the server\'s words (#1913)', async t => {
+  const source = { kind: 'ams360-document', clientId: '42', documentId: 'doc', filename: 'policy.pdf' }
+  const gone = 'This file is no longer available. Refresh the page and try again.'
+  const told = [
+    'We couldn\'t find this document in the newest 1,000 AMS360 documents for this client. Open it in AMS360 instead.',
+    'We couldn\'t find this document in AMS360 for this client. It may have been moved or deleted. Reload Files to see the current list.',
+    'We couldn\'t finish checking this client\'s AMS360 documents. Reload Files and try again, or open the document in AMS360 instead.',
+  ]
+  const f = await fixture(t)
+  const answer = (body, init) => f.fetchWith(() => Response.json(body, { status: 404, ...init }))
+  for (const detail of told) {
+    answer({ detail })
+    const result = await f.open(source)
+    assert.deepEqual([result.code, result.error], ['not-found', detail])
+  }
+  // Anything else the server says stays out of the message, and other files keep their words.
+  for (const body of [{ detail: 'Client not found' }, { detail: `We couldn't ${'x'.repeat(400)}` }, { detail: 'We couldn\'t find it.\nTraceback' }, { detail: { a: 1 } }, null]) {
+    answer(body)
+    assert.equal((await f.open(source)).error, gone)
+  }
+  f.fetchWith(() => new Response(told[0], { status: 404 }))
+  assert.equal((await f.open(source)).error, gone)
+  answer({ detail: told[0] })
+  for (const other of [{ kind: 'ams360-attachment', clientId: '42', uid: 'att' }, { kind: 'brinq-file', uid: 'file' }]) assert.equal((await f.open(other)).error, gone)
+  f.fetchWith(() => new Response('{"detail": "We couldn', { status: 404, headers: { 'content-type': 'application/json' } }))
+  assert.equal((await f.open(source)).error, gone)
+  assert.deepEqual(f.opens, [])
+})
+
+test('a removed file of another kind is said at once, also when the answer never ends', { timeout: 5000 }, async t => {
+  const f = await fixture(t)
+  const endless = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"detail": "We couldn\'t find it.')) } }),
+    { status: 404, headers: { 'content-type': 'application/json' } })
+  const link = () => Response.json({ url: 'https://sfo2.digitaloceanspaces.com/brinq/document?signature=1' })
+  for (const answer of [endless, url => url.includes('/api/files/') ? link() : endless()]) {
+    f.fetchWith(answer)
+    assert.equal((await f.open({ kind: 'brinq-file', uid: 'file' })).error, 'This file is no longer available. Refresh the page and try again.')
+  }
+})
+
 test('View in Brinq refuses non-email files without opening anything', async t => {
   const f = await fixture(t)
   const result = await f.view()

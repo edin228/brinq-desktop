@@ -120,15 +120,13 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
       if (!value.ok) {
         if (value.status === 401) fail('session', 'Your session expired. Sign in and try again.')
         if (value.status === 403) fail('permission', 'You no longer have access to this file. Refresh the page or contact your administrator.')
-        if (value.status === 404) fail('not-found', 'This file is no longer available. Refresh the page and try again.')
-        if (value.status === 429) {
-          let body = null
-          if ((value.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
-            try { body = JSON.parse((await readResponseWithLimit(value, MAX_METADATA_BYTES)).toString('utf8')) } catch { body = null }
-          }
+        let body = null
+        if ((value.status === 429 || (value.status === 404 && source.kind === 'ams360-document')) && (value.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
+          try { body = JSON.parse((await readResponseWithLimit(value, MAX_METADATA_BYTES)).toString('utf8')) } catch { body = null }
           check()
-          fail('rate-limit', rateLimitMessage(body))
         }
+        if (value.status === 404) fail('not-found', documentMissMessage(body) || 'This file is no longer available. Refresh the page and try again.')
+        if (value.status === 429) fail('rate-limit', rateLimitMessage(body))
         // The stored SMS owner enforces the existing 25 MiB upload/download cap.
         if (source.kind === 'sms-attachment' && value.status === 413) fail('provider', 'SMS attachment exceeds the 25 MiB (26,214,400 byte) download limit. Ask the sender for a smaller file or download it in RingCentral.', { limitBytes: 25 * 1024 * 1024 })
         if (source.kind === 'sms-attachment' && value.status === 503) fail('provider', 'The SMS attachment storage is unavailable. Try again later.')
@@ -316,6 +314,14 @@ function rateLimitMessage(body) {
   if (seconds === null) return limit ? `Download limit reached (${limit}). Try again shortly.` : fallback
   const wait = seconds < 90 ? (seconds === 1 ? '1 second' : `${seconds} seconds`) : `${Math.ceil(seconds / 60)} minutes`
   return `${limit ? `Download limit reached (${limit}).` : 'Download limit reached.'} Try again in ${wait}.`
+}
+
+// An AMS360 document that wasn't found: the server says whether it is gone, lies beyond the documents it can search, or
+// couldn't be looked for to the end, and what to do (`DocumentSearch.miss_message`). Only those sentences are shown, no other
+// detail (brinq-mono #1913).
+function documentMissMessage(body) {
+  const detail = body?.detail
+  return typeof detail === 'string' && /^We couldn't [\x20-\x7e]{1,280}$/.test(detail) ? detail : null
 }
 
 function result(code, error, extra = {}) {
