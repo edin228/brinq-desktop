@@ -388,7 +388,7 @@ const NOT_SAVED = 'Brinq couldn’t mark this file as coming from the internet, 
 // The viewer's own two handlers from main.js, with the real file owner behind them.
 async function viewerSave(t, overrides) {
   const f = await fixture(t, overrides)
-  const source = require('node:fs').readFileSync(require.resolve('../src/main'), 'utf8')
+  const source = require('node:fs').readFileSync(require.resolve('../src/main'), 'utf8').replaceAll('\r\n', '\n') // Windows checks it out with its own line ends
   const start = source.indexOf("ipcMain.handle(\n  'save-file-attachment'")
   const handlers = {}, files = require('../src/attachment-files')
   let authorized = true, whileChoosing = () => {}
