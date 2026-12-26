@@ -52,15 +52,18 @@ function createFileActions({ baseUrl, security, tempDir, showSaveDialog, openPat
   // An attachment inside an email shown in the viewer: the same rule as `save`, without a download.
   async function saveAttachment(target, content, stillAuthorized) {
     const stagingPath = stagingBeside(target)
+    let created = false
     try {
       if (!stillAuthorized()) canceled()
-      await fs.promises.writeFile(stagingPath, content, { flag: 'wx', mode: 0o600 })
+      const handle = await fs.promises.open(stagingPath, 'wx', 0o600)
+      created = true
+      try { await handle.writeFile(content) } finally { await handle.close() }
       await protect(stagingPath, target, true)
       if (!stillAuthorized()) canceled()
       await fs.promises.rename(stagingPath, target)
       return { ok: true, code: 'ok', canceled: false, unsafe: false }
     } catch (error) {
-      try { await fs.promises.rm(stagingPath, { force: true }) } catch { return cleanupFailure() }
+      try { if (created) await fs.promises.rm(stagingPath, { force: true }) } catch { return cleanupFailure() }
       return failure(error)
     }
   }

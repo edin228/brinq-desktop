@@ -351,7 +351,7 @@ async function viewerSave(t, overrides) {
   const source = require('node:fs').readFileSync(require.resolve('../src/main'), 'utf8')
   const start = source.indexOf("ipcMain.handle(\n  'save-file-attachment'")
   const handlers = {}, files = require('../src/attachment-files')
-  let authorized = true
+  let authorized = true, whileChoosing = () => {}
   require('node:vm').runInNewContext(source.slice(start, source.indexOf('// Authenticated remote files share one')), {
     ipcMain: { handle: (channel, fn) => { handlers[channel] = fn } }, fs: { promises: fs }, fileActions: f.actions,
     ...files, path, randomUUID, BASE_ORIGIN: BASE, app: { getPath: () => f.tempDir }, require: () => ({ retryUnlink() {} }),
@@ -359,11 +359,12 @@ async function viewerSave(t, overrides) {
     windowSecurity: { captureSender: () => () => authorized }, validateFileViewerSender: () => true,
     fileViewerStore: new Map([['viewer', { rawAttachments: [{ filename: 'quote.xlsm', content: PDF }, { filename: 'prices.xlsx', content: PDF }] }]]),
     BrowserWindow: { fromWebContents: () => ({ isDestroyed: () => false }) }, sanitizeDownloadName: name => name,
-    dialog: { showSaveDialog: async () => ({ canceled: false, filePath: f.target }) },
+    dialog: { showSaveDialog: async () => { whileChoosing(); return { canceled: false, filePath: f.target } } },
   })
   await fs.writeFile(f.target, 'original')
   return { ...f, saveAttachment: () => handlers['save-file-attachment']({}, 'viewer', 0),
-    openAttachment: () => handlers['open-file-attachment']({}, 'viewer', 1), leave() { authorized = false } }
+    openAttachment: () => handlers['open-file-attachment']({}, 'viewer', 1), leave() { authorized = false },
+    leaveWhileChoosing() { whileChoosing = () => { authorized = false } } }
 }
 
 test('Save As on an attachment in the email viewer marks it as from the internet before it replaces the target', async t => {
@@ -394,11 +395,42 @@ test('an attachment that cannot be marked, or whose window is gone, leaves the e
 
 test('a viewer closed while its save window was open writes nothing', async t => {
   const f = await viewerSave(t)
-  f.leave()
+  const touched = ['open', 'writeFile', 'rm'].map(name => t.mock.method(fs, name))
+  f.leaveWhileChoosing()
   assert.equal((await f.saveAttachment()).canceled, true)
+  assert.deepEqual(touched.map(call => call.mock.callCount()), [0, 0, 0])
   assert.deepEqual(f.marks, [])
   assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
   assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+})
+
+test('a helper file that could not be made is not removed: it may be somebody else\'s', async t => {
+  const f = await viewerSave(t)
+  t.mock.method(fs, 'open', async () => { throw Object.assign(new Error('exists'), { code: 'EEXIST' }) })
+  t.mock.method(fs, 'writeFile', async () => { throw Object.assign(new Error('exists'), { code: 'EEXIST' }) })
+  const removed = t.mock.method(fs, 'rm')
+  assert.equal((await f.saveAttachment()).ok, false)
+  assert.equal(removed.mock.callCount(), 0)
+  assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+})
+
+test('a save that fails while writing or closing keeps the old file and removes its helper after the close', async t => {
+  for (const broken of ['writeFile', 'close']) {
+    const f = await viewerSave(t), order = [], open = fs.open, rm = fs.rm
+    const opened = t.mock.method(fs, 'open', async (...args) => {
+      const handle = await open(...args), close = handle.close.bind(handle)
+      const full = () => Object.assign(new Error('no space'), { code: 'ENOSPC' })
+      if (broken === 'writeFile') handle.writeFile = async content => { await handle.write(content.subarray(0, 3)); throw full() }
+      handle.close = async () => { await close(); order.push('close'); if (broken === 'close') throw full() }
+      return handle
+    })
+    const removed = t.mock.method(fs, 'rm', async (...args) => { order.push('rm'); return rm(...args) })
+    const outcome = await f.saveAttachment()
+    opened.mock.restore(); removed.mock.restore()
+    assert.deepEqual([outcome.ok, outcome.canceled, order, f.marks], [false, false, ['close', 'rm'], []], broken)
+    assert.equal(await fs.readFile(f.target, 'utf8'), 'original')
+    assert.deepEqual(await fs.readdir(f.root), ['saved.pdf'])
+  }
 })
 
 test("the viewer's own Open says the same as Open in Brinq when an Office file can't be marked", async t => {
